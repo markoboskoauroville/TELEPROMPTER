@@ -652,6 +652,10 @@ final class Rig: ObservableObject {
             if let e = episode { UserDefaults.standard.set(t.line, forKey: "line." + e.episode) }
         }
         selected = t.file
+        // v19: Sound Recorder v30+ shows the same take as chosen in its group; older versions answer ok:false (ignored, silent)
+        if let e = episode {
+            Door.call("takes.select", ["group": "\(e.episode)_\(t.line)", "take": t.take]) { _ in }
+        }
         status = "\(t.line) take \(t.take) selected (\(String(format: "%.2f", t.seconds)) s)\(t.chosen ? ", the approved one" : "")."
     }
 
