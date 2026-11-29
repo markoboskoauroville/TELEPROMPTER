@@ -533,9 +533,15 @@ final class Rig: ObservableObject {
             }
         }
         if doorFunctions.contains("takes.export") {
+            // v11: takes.export never overwrites, so our own last stitch goes first (it is made again from the takes)
+            try? FileManager.default.removeItem(atPath: out)
             Door.call("takes.export", ["paths": files, "out": out, "gap_ms": 0], timeout: 60) { r in
-                if r?["ok"] as? Bool == true, let f = r?["file"] as? String { quoteIt(f, "Sound Recorder takes.export") }
-                else { self.localStitch(e.episode, out, quoteIt) }
+                if r?["ok"] as? Bool == true, let f = r?["file"] as? String {
+                    quoteIt(f, String(format: "by Sound Recorder, takes.export, %.2f s", r?["seconds"] as? Double ?? 0))
+                } else {
+                    let why = r?["message"] as? String ?? "no answer"
+                    self.localStitch(e.episode, out) { f, how in quoteIt(f, how + "; Sound Recorder's takes.export said: " + why) }
+                }
             }
         } else { localStitch(e.episode, out, quoteIt) }
     }
