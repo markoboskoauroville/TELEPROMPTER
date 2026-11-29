@@ -12,7 +12,7 @@ import Network
 //   POST /record/start, /record/stop   2 the countdown and the take through Sound Recorder (Mantra), Space's stop
 //   POST /listen, /take {file}         3 the take over the silent clip; which take
 //   POST /approve {dry_run} | {confirm:"spend"}   4 the Higgsfield job (dry_run stops before the paid call)
-//   POST /settings {picture_in_take, road}
+//   POST /settings {picture_in_take, road, resolution}
 //   POST /magnets {on}                 PatchWork and Sound Recorder stuck to the window, or free
 //   POST /source {source}              "patchwork" or an input device's name
 /// an optional as JSON: the value, or null
@@ -81,7 +81,8 @@ final class Api {
                     "phase": "\(r.phase)", "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100,
                     "clip": j(r.clip?.path), "clip_seconds": j(r.clip?.seconds), "clip_versions": r.clip?.versions ?? [], "showing": j(r.showing),
                     "selected_take": j(r.selected), "approve": r.approveTitle, "can_approve": r.canApprove,
-                    "picture_in_take": r.pictureInTake, "road": r.road,
+                    "picture_in_take": r.pictureInTake, "road": r.road, "resolution": r.res,
+                    "mode": r.generateMode ? "generate" : "replace", "frame": j(r.frame),
                     "guides": Array(r.guides.keys).sorted(), "source": r.source, "magnets": r.magnetState, "status": r.status,
                     "takes_dir": r.takesDir]
         case "/episodes":
@@ -131,7 +132,8 @@ final class Api {
         case "/settings":
             if let p = a["picture_in_take"] as? Bool { r.setPictureInTake(p) }
             if let road = a["road"] as? String { r.setRoad(road) }
-            return ["ok": true, "picture_in_take": r.pictureInTake, "road": r.road]
+            if let res = a["resolution"] as? String { r.setRes(res) }
+            return ["ok": true, "picture_in_take": r.pictureInTake, "road": r.road, "resolution": r.res]
         default:
             return ["ok": false, "message": "GET /status /episodes /takes; POST /open /line /play /record/start /record/stop /listen /take /approve /magnets /source /settings"]
         }

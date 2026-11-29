@@ -66,7 +66,7 @@ struct Take: Identifiable, Hashable {
 struct Clip { var path: String; var seconds: Double; var versions: [String]; var latest: String }
 
 /// the price on the APPROVE button, for one take (voice_swap.py --quote)
-struct Quote { var credits: Double?; var balance: Double?; var error: String?; var notes: [String]; var road: String }
+struct Quote { var credits: Double?; var balance: Double?; var error: String?; var notes: [String]; var road: String; var res: String; var seconds: Double?; var take: Double? }
 
 enum Phase: Equatable { case idle, playing, countdown(Int), recording, saving, listening, sending }
 
@@ -99,7 +99,16 @@ final class Rig: ObservableObject {
     @Published var selected: String?             // the take LISTEN plays and APPROVE sends
     @Published var quotes: [String: Quote] = [:]
     @Published var quoting: String?
-    @Published var road: String = UserDefaults.standard.string(forKey: "road") ?? "A"
+    /// v4, voice first (Marko 29.11.2026: "in the creation of the video for the first time, to have already my voice baked in"):
+    /// a line without a clip GENERATEs its first clip from its start frame with his take (road B, or C); a line with a clip
+    /// offers the replacement (road A, or C). The resolution is one visible choice, remembered.
+    @Published var genRoad: String = UserDefaults.standard.string(forKey: "genRoad") ?? "B"
+    @Published var editRoad: String = UserDefaults.standard.string(forKey: "editRoad") ?? "A"
+    @Published var res: String = UserDefaults.standard.string(forKey: "res") ?? "720p"
+    @Published var frame: String?                // the line's start frame (shown when it has no clip yet)
+    @Published var lineInfo = false              // the line's clip / frame has been looked up
+    var generateMode: Bool { clip == nil }
+    var road: String { generateMode ? genRoad : editRoad }
     @Published var showing: String?              // the clip file in the player now
 
     let player = AVPlayer()
@@ -223,8 +232,8 @@ final class Rig: ObservableObject {
     }
 
     /// a new line: its clip, its last take selected (and quoted), the player shows the clip's newest version
-    private func lineChanged() {
-        clip = nil; showing = nil
+    func lineChanged(playAfter: Bool = false) {
+        clip = nil; showing = nil; frame = nil; lineInfo = false
         player.replaceCurrentItem(with: nil)
         selected = lineTakes.last?.file
         guard let e = episode, !whole else { return }
@@ -233,11 +242,18 @@ final class Rig: ObservableObject {
             let (_, out) = self.tool(["voice_swap.py", e.episode, id, "--info", "--json"])
             let r = self.result(out)
             DispatchQueue.main.async {
-                guard self.lineID == id, let r, r["ok"] as? Bool == true, let p = r["clip"] as? String else { return }
+                guard self.lineID == id, let r, r["ok"] as? Bool == true else { return }
+                self.lineInfo = true
+                self.frame = r["frame"] as? String
+                guard let p = r["clip"] as? String else {
+                    if let s = self.selected, self.quotes[s] == nil { self.quote(s) }
+                    return
+                }
                 let vers = (r["versions"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
                 self.clip = Clip(path: p, seconds: r["clip_seconds"] as? Double ?? 0, versions: vers, latest: r["latest"] as? String ?? p)
                 self.show(self.clip!.latest)
                 if let s = self.selected, self.quotes[s] == nil { self.quote(s) }
+                if playAfter { self.togglePlay() }
             }
         }
     }
@@ -434,33 +450,39 @@ final class Rig: ObservableObject {
     // MARK: 4 APPROVE: the price first (free quote), then ONE job started by the app itself
 
     func quote(_ file: String) {
-        guard let e = episode, let t = takes.first(where: { $0.file == file }), t.line != WHOLE, clip != nil else { return }
+        guard let e = episode, let t = takes.first(where: { $0.file == file }), t.line != WHOLE, clip != nil || frame != nil else { return }
         quoting = file
-        let road = self.road
+        let road = self.road, res = self.res
         DispatchQueue.global().async {
-            let (_, out) = self.tool(["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--quote", "--road", road, "--json"])
+            let (_, out) = self.tool(["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--quote", "--road", road, "--res", res, "--json"])
             let r = self.result(out)
             DispatchQueue.main.async {
                 if self.quoting == file { self.quoting = nil }
                 self.quotes[file] = Quote(credits: r?["credits"] as? Double, balance: r?["balance"] as? Double,
                                           error: r == nil ? "no answer from voice_swap.py" : r?["error"] as? String,
-                                          notes: r?["notes"] as? [String] ?? [], road: road)
+                                          notes: r?["notes"] as? [String] ?? [], road: road, res: res,
+                                          seconds: r?["seconds_charged"] as? Double, take: r?["take_seconds"] as? Double)
             }
         }
     }
 
+    var actionWord: String { generateMode ? "GENERATE" : "APPROVE" }
     var approveTitle: String {
-        guard !whole else { return "APPROVE (one line at a time)" }
-        guard clip != nil else { return "APPROVE · no clip for this line" }
-        guard let f = selected else { return "APPROVE" }
+        let w = actionWord
+        guard !whole else { return "\(w) (one line at a time)" }
+        guard lineInfo else { return w }
+        guard clip != nil || frame != nil else { return "GENERATE · the start frame is not made yet" }
+        guard let f = selected else { return "\(w) · record a take first" }
         if phase == .sending { return "SENDING…" }
-        if quoting == f { return "APPROVE · quoting…" }
-        guard let q = quotes[f] else { return "APPROVE · no quote yet" }
-        guard let c = q.credits else { return "APPROVE · no quote (\(q.error ?? "unknown"))" }
-        return "APPROVE · \(fmt(c)) credits · " + (q.balance.map { "\(fmt($0)) left" } ?? "balance unknown")
+        if quoting == f { return "\(w) · quoting…" }
+        guard let q = quotes[f], q.road == road, q.res == res else { return "\(w) · no quote yet" }
+        guard let c = q.credits else { return "\(w) · no quote (\(q.error ?? "unknown"))" }
+        let secs = q.seconds.map { " · \(fmt($0)) s" } ?? ""
+        return "\(w) · \(fmt(c)) credits\(secs) · " + (q.balance.map { "\(fmt($0)) left" } ?? "balance unknown")
     }
     var canApprove: Bool {
-        guard !whole, phase == .idle, clip != nil, let f = selected, let q = quotes[f], q.credits != nil, q.road == road else { return false }
+        guard !whole, phase == .idle, clip != nil || frame != nil, let f = selected, let q = quotes[f], q.credits != nil,
+              q.road == road, q.res == res else { return false }
         return true
     }
 
@@ -480,7 +502,7 @@ final class Rig: ObservableObject {
         writeTakes()
         phase = .sending
         status = dryRun ? "Dry run: checking everything up to the paid call…" : "Sending take \(t.take) to Higgsfield (\(fmt(c)) credits)…"
-        var args = ["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--spend", "--cap", String(c), "--road", road, "--json"]
+        var args = ["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--spend", "--cap", String(c), "--road", road, "--res", res, "--json"]
         if dryRun { args.append("--dry-run") }
         if again { args.append("--again") }
         DispatchQueue.global().async {
@@ -496,9 +518,8 @@ final class Rig: ObservableObject {
                     self.status = "Dry run passed: quote \(fmt(c)) credits, cap held, the paid call was NOT made. Charged: nothing."
                 } else if r["ok"] as? Bool == true, let p = r["result"] as? String {
                     let v = r["version"].map { "\($0)" } ?? "?", left = r["balance_after"].map { "\($0)" } ?? "?"
-                    self.status = "New version v\(v) arrived. Charged \(charged) credits, \(left) left."
-                    self.clip?.versions.append(p); self.clip?.latest = p
-                    self.show(p); self.togglePlay()
+                    self.status = (v == "1" ? "The clip is made (v1, his voice baked in)." : "New version v\(v) arrived.") + " Charged \(charged) credits, \(left) left. \((p as NSString).lastPathComponent)"
+                    self.lineChanged(playAfter: true)
                 } else {
                     self.status = "Not done: \(r["error"] as? String ?? "unknown"). Charged: \(r["charged"] == nil || r["charged"] is NSNull ? "nothing" : charged + " credits")."
                 }
@@ -578,7 +599,13 @@ final class Rig: ObservableObject {
     func setPictureInTake(_ on: Bool) { guard !busy else { return }; pictureInTake = on; UserDefaults.standard.set(on, forKey: "pictureInTake") }
     func setRoad(_ r: String) {
         guard !busy, ["A", "B", "C"].contains(r) else { return }
-        road = r; UserDefaults.standard.set(r, forKey: "road")
+        if generateMode { guard r != "A" else { return }; genRoad = r; UserDefaults.standard.set(r, forKey: "genRoad") }
+        else { guard r != "B" else { return }; editRoad = r; UserDefaults.standard.set(r, forKey: "editRoad") }
+        quotes = [:]; if let s = selected { quote(s) }
+    }
+    func setRes(_ r: String) {
+        guard !busy, ["480p", "720p", "1080p"].contains(r), r != res else { return }
+        res = r; UserDefaults.standard.set(r, forKey: "res")
         quotes = [:]; if let s = selected { quote(s) }
     }
 

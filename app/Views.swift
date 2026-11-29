@@ -50,6 +50,7 @@ struct PrompterView: View {
                 }
                 lineList.frame(maxHeight: .infinity)
                 chips
+                resolution
                 controls
                 footer
             }
@@ -99,8 +100,12 @@ struct PrompterView: View {
         ZStack(alignment: .topLeading) {
             Rectangle().fill(Color.black)
             if rig.showing != nil { PlayerPane(player: rig.player) }
-            else {
-                Text(rig.clip == nil ? "No clip for this line yet.\nPLAY reads it with the guide voice." : "")
+            else if let f = rig.frame, let img = NSImage(contentsOfFile: f) {
+                // voice first: the start frame as a still until the clip is generated with his take
+                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("Start frame")
+            } else {
+                Text(rig.lineInfo ? "The start frame of this line is not made yet.\nPLAY reads it with the guide voice." : "")
                     .font(.system(size: 12)).foregroundStyle(Ink.dim).multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -211,7 +216,10 @@ struct PrompterView: View {
                 if let g = rig.whole ? nil : rig.guides[rig.lineID]?.seconds { Text("guide \(secs(g))").foregroundStyle(g > (t ?? .infinity) + 0.25 ? Ink.amber : Ink.dim) }
             }
             if rig.phase == .recording { Text(String(format: "● %.1f s", rig.elapsed)).foregroundStyle(Ink.red) }
-            else if let k = take { Text("take \(k.take) · \(String(format: "%.2f", k.seconds)) s").foregroundStyle(k.seconds > limit + 0.2 ? Ink.amber : Ink.green) }
+            else if let k = take {
+                Text("take \(k.take) · \(String(format: "%.2f", k.seconds)) s").foregroundStyle(k.seconds > limit + 0.2 ? Ink.amber : Ink.green)
+                if let q = rig.quotes[k.file], let c = q.seconds, q.road != "A" { Text("charged for \(fmt(c)) s (whole seconds, 4 at least)").foregroundStyle(Ink.dim).font(.system(size: 11, design: .monospaced)) }
+            }
         }
         .font(.system(size: 13, design: .monospaced))
     }
@@ -263,6 +271,21 @@ struct PrompterView: View {
         }
     }
 
+    /// the resolution beside the price (the quotes differ a lot: 480p, 720p, 1080p), remembered
+    var resolution: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            Text(rig.generateMode ? "first generation, his voice baked in:" : "replace the voice of this clip:").foregroundStyle(Ink.dim)
+            Picker("", selection: Binding(get: { rig.res }, set: { rig.setRes($0) })) {
+                Text("480p").tag("480p"); Text("720p").tag("720p"); Text("1080p").tag("1080p")
+            }
+            .pickerStyle(.segmented).fixedSize().disabled(rig.busy)
+            .accessibilityLabel("Resolution")
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11))
+    }
+
     func step(_ n: Int, _ word: String, on: Bool, colour: Color, id: String, _ act: @escaping () -> Void) -> some View {
         Button(action: act) {
             HStack(spacing: 8) {
@@ -295,9 +318,13 @@ struct PrompterView: View {
                     .toggleStyle(.checkbox).disabled(rig.busy)
                     .help("On: the clip runs silently during the take, so you speak to the lips and the take fits the clip")
                 Menu {
-                    Button("A · edit, keeps the picture (Seedance 2.5)") { rig.setRoad("A") }
-                    Button("B · made again from the start frame (Seedance 2.5)") { rig.setRoad("B") }
-                    Button("C · cheapest, unproven (Seedance 2.0 Mini)") { rig.setRoad("C") }
+                    if rig.generateMode {
+                        Button("B · Seedance 2.5 from the start frame (the EP00 test's road)") { rig.setRoad("B") }
+                        Button("C · Seedance 2.0 Mini from the start frame (cheapest, unproven)") { rig.setRoad("C") }
+                    } else {
+                        Button("A · Seedance 2.5 edit, keeps the picture") { rig.setRoad("A") }
+                        Button("C · Seedance 2.0 Mini guided by the clip (cheapest, unproven)") { rig.setRoad("C") }
+                    }
                 } label: { Text("road \(rig.road)").lineLimit(1) }
                 .menuStyle(.borderlessButton).fixedSize().disabled(rig.busy)
                 .accessibilityLabel("Higgsfield road")
