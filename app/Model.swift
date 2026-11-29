@@ -2,9 +2,16 @@ import AppKit
 import AVFoundation
 import CoreAudio
 
-// The rig's state: the episode, its lines, the takes, the guide voice, the recorder and the magnets.
-// The episode files are read by the reels repository's own reader (tools/episode_lines.py, the one module for the
-// format), the guide takes are made by its tools/guide_voice.py; this app never parses the format itself.
+// The rig's state: the episode, its lines, the clip, the takes, the guide voice, the recorder, the magnets and the
+// Higgsfield job. The episode files are read by the reels repository's own reader (tools/episode_lines.py, the one module
+// for the format); the guide takes are made by its tools/guide_voice.py; the lip-sync job is its tools/voice_swap.py,
+// started by this app as a process when Marko presses APPROVE (no AI model anywhere in the loop).
+//
+// The loop (v3, Marko 29.11.2026: "I see the video once, and then I have a countdown on the screen from five to zero ...
+// I see the red button: it's recording ... When I'm done, I just press the space bar and we save the file. And then I can
+// play the file ... and if it's good, I press the button approve ... You just send this audio to Higgsfield"):
+//   1 PLAY the clip (with the guide voice)  2 RECORD: 5 4 3 2 1 0, red mark, Space stops and saves
+//   3 LISTEN: the take over the silent clip  4 APPROVE · N credits · B left: one Higgsfield job, the next version plays
 
 struct Line: Codable, Identifiable, Hashable {
     let id: String
@@ -12,6 +19,8 @@ struct Line: Codable, Identifiable, Hashable {
     let text: String
     let start: Double?
     let end: Double?
+    let shot_start: Double?
+    let offset: Double?
     let target: Double?
     let words: Int
     let mode: String
@@ -53,6 +62,14 @@ struct Take: Identifiable, Hashable {
     var id: String { file }
 }
 
+/// the clip of a line and its versions (voice_swap.py --info)
+struct Clip { var path: String; var seconds: Double; var versions: [String]; var latest: String }
+
+/// the price on the APPROVE button, for one take (voice_swap.py --quote)
+struct Quote { var credits: Double?; var balance: Double?; var error: String?; var notes: [String]; var road: String }
+
+enum Phase: Equatable { case idle, playing, countdown(Int), recording, saving, listening, sending }
+
 let WHOLE = "WHOLE"
 let PATCHWORK = "patchwork"
 let patchApp = SnapCompanion.App(bundleID: "com.bluecataudio.blue-cat-s-patchwork", path: "/Applications/Blue Cat's PatchWork.app", name: "Blue Cat's PatchWork")
@@ -69,24 +86,34 @@ final class Rig: ObservableObject {
     @Published var takes: [Take] = []
     @Published var guides: [String: Guide] = [:]
     @Published var status = ""
-    @Published var recording = false
-    @Published var starting = false
-    @Published var elapsed: Double = 0
-    @Published var guidePlaying = false
-    @Published var guideTime: Double = 0
-    @Published var playingTake: String?
+    @Published var phase: Phase = .idle
+    @Published var elapsed: Double = 0          // seconds into the take (recording) or into PLAY / LISTEN
     @Published var makingGuide = false
     @Published var snapped = false
     @Published var magnetText = ""
     @Published var source: String = UserDefaults.standard.string(forKey: "source") ?? PATCHWORK
+    /// classic ADR: the clip runs silently during the take so he speaks to the lips (default on; the APPROVE road keeps the
+    /// clip's length, so a take that follows the picture fits it)
+    @Published var pictureInTake: Bool = UserDefaults.standard.object(forKey: "pictureInTake") as? Bool ?? true
+    @Published var clip: Clip?
+    @Published var selected: String?             // the take LISTEN plays and APPROVE sends
+    @Published var quotes: [String: Quote] = [:]
+    @Published var quoting: String?
+    @Published var road: String = UserDefaults.standard.string(forKey: "road") ?? "A"
+    @Published var showing: String?              // the clip file in the player now
 
-    private var player: AVAudioPlayer?
-    private var takePlayer: AVAudioPlayer?
+    let player = AVPlayer()
+    private var audio: AVAudioPlayer?
     private var tick: Timer?
-    private var recStart: Date?
+    private var t0: Date?
     private var pending: (file: String, line: String, take: Int, target: Double?)?
     private var patch: SnapCompanion?
     private var recorder: SnapCompanion?
+    private var stopping = false
+    private var job: Process?
+
+    var recording: Bool { phase == .recording || phase == .saving }
+    var busy: Bool { phase != .idle }
 
     // MARK: the window and the magnets
 
@@ -98,41 +125,61 @@ final class Rig: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.patch?.restore(); self?.recorder?.restore() }
     }
 
-    /// MAGNETS: both snapped, or both free
-    func toggleMagnets() {
-        if snapped { patch?.unsnap(); recorder?.unsnap() } else { patch?.snap(); recorder?.snap() }
-    }
+    func toggleMagnets() { if snapped { patch?.unsnap(); recorder?.unsnap() } else { patch?.snap(); recorder?.snap() } }
     func magnets(_ on: Bool) { if on != snapped { toggleMagnets() } }
     var magnetState: [String: Any] {
-        ["patchwork": patch?.isSnapped ?? false, "recorder": recorder?.isSnapped ?? false,
-         "accessibility": AXIsProcessTrusted(), "text": magnetText]
+        ["patchwork": patch?.isSnapped ?? false, "recorder": recorder?.isSnapped ?? false, "accessibility": AXIsProcessTrusted(), "text": magnetText]
     }
 
-    // MARK: episodes
+    // MARK: episodes and lines
 
     var takesDir: String { repo + "/takes/" + (episode?.episode ?? "none") }
     var line: Line? { guard let e = episode, !e.lines.isEmpty else { return nil }; return e.lines[min(max(0, index), e.lines.count - 1)] }
     var lineID: String { whole ? WHOLE : (line?.id ?? "") }
     var target: Double? { whole ? episode?.whole_target : line?.target }
+    /// where the line begins inside its clip (the shot's start to the line's start)
+    var offset: Double { whole ? 0 : max(0, line?.offset ?? 0) }
 
-    private func python(_ args: [String]) -> Data? {
+    @discardableResult
+    func tool(_ args: [String], lines: ((String) -> Void)? = nil) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         p.arguments = ["-I", repo + "/tools/" + args[0]] + Array(args.dropFirst())
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" + (env["PATH"].map { ":" + $0 } ?? "")
+        p.environment = env
         let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
-        do { try p.run() } catch { return nil }
-        let d = out.fileHandleForReading.readDataToEndOfFile()
+        do { try p.run() } catch { return (-1, "") }
+        if args.contains("--spend") { DispatchQueue.main.async { self.job = p } }
+        var all = ""
+        let h = out.fileHandleForReading
+        var buf = Data()
+        while true {
+            let d = h.availableData
+            if d.isEmpty { break }
+            buf.append(d)
+            while let nl = buf.firstIndex(of: 10) {
+                let s = String(decoding: buf[buf.startIndex..<nl], as: UTF8.self)
+                buf.removeSubrange(buf.startIndex...nl)
+                all += s + "\n"; lines?(s)
+            }
+        }
+        if !buf.isEmpty { let s = String(decoding: buf, as: UTF8.self); all += s; lines?(s) }
         p.waitUntilExit()
-        return p.terminationStatus == 0 ? d : nil
+        return (p.terminationStatus, all)
+    }
+    private func data(_ args: [String]) -> Data? { let (c, s) = tool(args); return c == 0 ? Data(s.utf8) : nil }
+    private func result(_ s: String) -> [String: Any]? {
+        guard let l = s.split(separator: "\n").last(where: { $0.hasPrefix("RESULT ") }) else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(l.dropFirst(7).utf8)) as? [String: Any]
     }
 
     func loadEpisodes() {
         DispatchQueue.global().async {
-            let d = self.python(["episode_lines.py", "--list", "--json"])
-            let list = d.flatMap { try? JSONDecoder().decode([EpisodeRef].self, from: $0) } ?? []
+            let list = self.data(["episode_lines.py", "--list", "--json"]).flatMap { try? JSONDecoder().decode([EpisodeRef].self, from: $0) } ?? []
             DispatchQueue.main.async {
                 self.episodes = list
-                if list.isEmpty { self.status = "No episodes found in \(self.repo) (tools/episode_lines.py)." ; return }
+                if list.isEmpty { self.status = "No episodes found in \(self.repo) (tools/episode_lines.py)."; return }
                 let last = UserDefaults.standard.string(forKey: "episode") ?? list[0].episode
                 self.open(list.first { $0.episode == last }?.episode ?? list[0].episode)
             }
@@ -140,33 +187,67 @@ final class Rig: ObservableObject {
     }
 
     func open(_ id: String) {
-        guard !recording else { return }
-        stopGuide(); stopTake()
+        guard !busy else { return }
         DispatchQueue.global().async {
-            let d = self.python(["episode_lines.py", "--json", id])
-            guard let d, let e = try? JSONDecoder().decode(Episode.self, from: d) else {
+            guard let d = self.data(["episode_lines.py", "--json", id]), let e = try? JSONDecoder().decode(Episode.self, from: d) else {
                 DispatchQueue.main.async { self.status = "Episode \(id) could not be read." }; return }
             DispatchQueue.main.async {
                 self.episode = e
-                self.index = 0
                 UserDefaults.standard.set(id, forKey: "episode")
                 self.readTakes(); self.readGuides()
+                let first = e.lines.firstIndex { l in self.clipExists(e.episode, l.id) } ?? 0
+                self.selectLine(first)
                 self.status = "\(e.episode) \(e.title): \(e.lines.count) lines, \(e.whole_words) words" + (e.whole_target.map { String(format: ", %.1f s spoken", $0) } ?? "")
             }
         }
     }
 
-    func step(_ d: Int) {
-        guard !recording, let e = episode, !e.lines.isEmpty else { return }
-        stopGuide()
-        index = min(max(0, index + d), e.lines.count - 1)
+    private func clipExists(_ ep: String, _ id: String) -> Bool {
+        if FileManager.default.fileExists(atPath: repo + "/production/video/\(ep)_\(id).mp4") { return true }
+        let m = (try? String(contentsOfFile: repo + "/production/video/CLIPS.txt", encoding: .utf8)) ?? ""
+        return m.split(separator: "\n").contains { $0.hasPrefix("\(ep) \(id) ") }
     }
-    func select(_ i: Int) { guard !recording else { return }; stopGuide(); whole = false; index = i }
+
+    func selectLine(_ i: Int) {
+        guard !busy, let e = episode, !e.lines.isEmpty else { return }
+        whole = false
+        index = min(max(0, i), e.lines.count - 1)
+        lineChanged()
+    }
+    func step(_ d: Int) { selectLine(index + d) }
+    func setWhole(_ w: Bool) { guard !busy else { return }; whole = w; lineChanged() }
     func episodeStep(_ d: Int) {
-        guard !recording, let e = episode, let i = episodes.firstIndex(where: { $0.episode == e.episode }) else { return }
+        guard !busy, let e = episode, let i = episodes.firstIndex(where: { $0.episode == e.episode }) else { return }
         let j = min(max(0, i + d), episodes.count - 1)
         if j != i { open(episodes[j].episode) }
     }
+
+    /// a new line: its clip, its last take selected (and quoted), the player shows the clip's newest version
+    private func lineChanged() {
+        clip = nil; showing = nil
+        player.replaceCurrentItem(with: nil)
+        selected = lineTakes.last?.file
+        guard let e = episode, !whole else { return }
+        let id = lineID
+        DispatchQueue.global().async {
+            let (_, out) = self.tool(["voice_swap.py", e.episode, id, "--info", "--json"])
+            let r = self.result(out)
+            DispatchQueue.main.async {
+                guard self.lineID == id, let r, r["ok"] as? Bool == true, let p = r["clip"] as? String else { return }
+                let vers = (r["versions"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+                self.clip = Clip(path: p, seconds: r["clip_seconds"] as? Double ?? 0, versions: vers, latest: r["latest"] as? String ?? p)
+                self.show(self.clip!.latest)
+                if let s = self.selected, self.quotes[s] == nil { self.quote(s) }
+            }
+        }
+    }
+
+    private func show(_ path: String) {
+        showing = path
+        player.replaceCurrentItem(with: AVPlayerItem(url: URL(fileURLWithPath: path)))
+        player.seek(to: .zero)
+    }
+    func showVersion(_ path: String) { guard !busy else { return }; show(path) }
 
     // MARK: the guide voice
 
@@ -181,52 +262,267 @@ final class Rig: ObservableObject {
         guides = g
     }
 
-    var hasGuide: Bool { whole ? !(episode?.lines.isEmpty ?? true) && (episode?.lines.allSatisfy { guides[$0.id] != nil } ?? false) : guides[lineID] != nil }
-
-    /// Space: the guide of this line (or the next missing line made first); never while recording
-    func toggleGuide() {
-        guard !recording else { return }
-        if guidePlaying { stopGuide(); return }
-        if whole { status = "The guide plays line by line: choose a line (LINE) to hear it."; return }
-        guard let l = line else { return }
-        guard guides[l.id] != nil else { makeGuide(); return }
-        stopTake()
-        guard let p = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: guidePath(l.id) + ".wav")) else { status = "The guide take cannot be played."; return }
-        player = p; p.play(); guidePlaying = true; guideTime = 0
-        startTick()
-    }
-    func stopGuide() { player?.stop(); player = nil; if guidePlaying { guidePlaying = false; guideTime = 0 } }
-
     func makeGuide() {
         guard let e = episode, !makingGuide else { return }
         makingGuide = true
         status = "Making the guide voice for \(e.episode) (Speechify, wyatt_32)…"
         DispatchQueue.global().async {
-            let ok = self.python(["guide_voice.py", e.episode]) != nil
+            let (c, _) = self.tool(["guide_voice.py", e.episode])
             DispatchQueue.main.async {
-                self.makingGuide = false
-                self.readGuides()
-                self.status = ok ? "Guide voice ready: Space plays it." : "The guide voice could not be made (tools/guide_voice.py)."
+                self.makingGuide = false; self.readGuides()
+                self.status = c == 0 ? "Guide voice ready." : "The guide voice could not be made (tools/guide_voice.py)."
+            }
+        }
+    }
+
+    // MARK: 1 PLAY: the clip once with its sound (a clip without sound gets the guide voice at the line's place)
+
+    func togglePlay() {
+        if phase == .playing || phase == .listening { stopAll(); return }
+        guard phase == .idle, !whole else { return }
+        guard let l = line else { return }
+        if clip == nil && guides[l.id] == nil { makeGuide(); return }
+        phase = .playing; elapsed = 0; t0 = Date()
+        if let c = showing ?? clip?.latest {
+            if showing != c { show(c) }
+            player.isMuted = false
+            player.seek(to: .zero); player.play()
+            let hasSound = !(player.currentItem?.asset.tracks(withMediaType: .audio).isEmpty ?? true)
+            if !hasSound { playAudio(guidePath(l.id) + ".wav", after: offset) }
+        } else {
+            playAudio(guidePath(l.id) + ".wav", after: 0)
+        }
+        startTick()
+    }
+
+    private func playAudio(_ path: String, after: Double) {
+        guard let a = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)) else { return }
+        audio = a; a.prepareToPlay()
+        a.play(atTime: a.deviceCurrentTime + after)
+    }
+
+    func stopAll() {
+        player.pause(); audio?.stop(); audio = nil
+        if phase == .playing || phase == .listening || phase.isCountdown { phase = .idle }
+        elapsed = 0
+    }
+
+    // MARK: 2 RECORD: 5 4 3 2 1 0, then the take; Space stops and saves
+
+    func record() {
+        if phase == .recording { stopRecord(); return }
+        if case .countdown = phase { stopAll(); status = "Countdown stopped."; return }
+        guard phase == .idle, episode != nil, line != nil || whole else { return }
+        if source == PATCHWORK && NSRunningApplication.runningApplications(withBundleIdentifier: patchApp.bundleID).isEmpty {
+            status = "Blue Cat's PatchWork is not open: MAGNETS opens it (or choose another source under 'record from')."; return
+        }
+        stopAll()
+        if let c = clip?.path { show(c) }                    // the take is spoken to the clip as it was made (the guide version)
+        countdown(5)
+    }
+
+    private func countdown(_ n: Int) {
+        guard phase == .idle || phase.isCountdown else { return }
+        phase = .countdown(n)
+        if n == 0 { startTake(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.phase == .countdown(n) else { return }
+            self.countdown(n - 1)
+        }
+    }
+
+    private func startTake(attempt: Int = 0) {
+        guard let e = episode else { phase = .idle; return }
+        let id = lineID
+        let n = (takes.filter { $0.line == id }.map(\.take).max() ?? 0) + 1
+        let file = "\(e.episode)_\(id)_t\(String(format: "%02d", n)).wav"
+        try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
+        var args: [String: Any] = ["out": takesDir + "/" + file, "gain_db": 0, "hold_voice": true]
+        let fn: String
+        if source == PATCHWORK { fn = "record.app"; args["bundle"] = patchApp.bundleID } else { fn = "record.input"; args["device"] = source }
+        let asked = Date()
+        Door.call(fn, args) { r in
+            if r == nil, attempt == 0 {
+                self.status = "Opening Sound Recorder…"
+                let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: recorderApp.path), configuration: cfg) { _, _ in }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.startTake(attempt: 1) }
+                return
+            }
+            guard let r, r["ok"] as? Bool == true else {
+                self.phase = .idle
+                self.status = "Sound Recorder did not start: " + ((r?["message"] as? String) ?? "its door (127.0.0.1:\(Door.port)) does not answer"); return }
+            // the picture starts when the recorder says it records, so picture and voice begin together
+            self.pending = (file, id, n, self.target)
+            self.phase = .recording; self.t0 = Date(); self.elapsed = 0; self.stopping = false
+            if self.pictureInTake, !self.whole, self.showing != nil { self.player.isMuted = true; self.player.seek(to: .zero); self.player.play() }
+            self.status = String(format: "● Recording %@ take %d (the recorder answered in %.2f s). Space stops and saves.", id, n, Date().timeIntervalSince(asked))
+            self.startTick(); self.watchRecorder()
+        }
+    }
+
+    /// the recorder is asked twice a second while a take runs; a take it gave up on ends here at once with its reason
+    private func watchRecorder() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard self.phase == .recording, !self.stopping else { return }
+            Door.call("record.status", [:]) { r in
+                guard self.phase == .recording, !self.stopping else { return }
+                let job = r?["job"] as? [String: Any] ?? [:]
+                let state = job["state"] as? String ?? ""
+                if r == nil || state == "failed" || (state != "recording" && (r?["recording"] as? Bool) != true && self.elapsed > 2) {
+                    self.phase = .idle; self.pending = nil; self.player.pause()
+                    self.status = "The take stopped: " + ((job["error"] as? String) ?? (r == nil ? "Sound Recorder quit" : "Sound Recorder is not recording"))
+                    return
+                }
+                self.watchRecorder()
+            }
+        }
+    }
+
+    func stopRecord() {
+        guard phase == .recording else { return }
+        stopping = true; phase = .saving
+        player.pause()
+        status = "Saving…"
+        Door.call("record.stop", [:]) { _ in self.waitDone(tries: 60) }
+    }
+
+    private func waitDone(tries: Int) {
+        Door.call("record.status", [:]) { r in
+            let job = r?["job"] as? [String: Any] ?? [:]
+            let state = job["state"] as? String ?? ""
+            if state == "recording" || (r?["recording"] as? Bool == true), tries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.waitDone(tries: tries - 1) }; return
+            }
+            self.phase = .idle; self.stopping = false
+            guard let p = self.pending else { return }
+            self.pending = nil
+            guard state == "done" else { self.status = "The take was not saved: " + ((job["error"] as? String) ?? "Sound Recorder gave no take"); return }
+            let secs = (job["seconds"] as? Double) ?? self.elapsed
+            let peak = job["peak_dbfs"] as? Double
+            let f = DateFormatter(); f.dateFormat = "d.M.yyyy HH:mm"
+            self.takes.append(Take(file: p.file, line: p.line, take: p.take, seconds: secs, target: p.target, peak: peak, chosen: false,
+                                   date: f.string(from: Date()), source: self.source == PATCHWORK ? "PatchWork" : self.source))
+            self.writeTakes()
+            self.selected = p.file
+            var s = "\(p.line) take \(p.take): \(String(format: "%.2f", secs)) s"
+            if let c = self.clip, !self.whole { s += String(format: " for a %.2f s clip", c.seconds) + (secs > c.seconds + 0.2 ? " (LONGER than the clip)" : "") }
+            else if let t = p.target { s += String(format: " of %.2f s", t) }
+            if let pk = peak { s += String(format: ", peak %.1f dBFS", pk) + (pk < -40 ? " (nearly silent: check PatchWork's input)" : "") }
+            self.status = s
+            if !self.whole { self.quote(p.file) }
+        }
+    }
+
+    // MARK: 3 LISTEN: the take over the silent clip, from the start
+
+    func listen() {
+        if phase == .listening || phase == .playing { stopAll(); return }
+        guard phase == .idle, let f = selected else { status = "No take yet: RECORD first."; return }
+        phase = .listening; elapsed = 0; t0 = Date()
+        if let c = clip?.path, !whole { if showing != c { show(c) }; player.isMuted = true; player.seek(to: .zero); player.play() }
+        playAudio(takesDir + "/" + f, after: 0)
+        startTick()
+    }
+
+    func selectTake(_ t: Take) {
+        guard !busy else { return }
+        selected = t.file
+        if quotes[t.file] == nil, !whole { quote(t.file) }
+    }
+
+    // MARK: 4 APPROVE: the price first (free quote), then ONE job started by the app itself
+
+    func quote(_ file: String) {
+        guard let e = episode, let t = takes.first(where: { $0.file == file }), t.line != WHOLE, clip != nil else { return }
+        quoting = file
+        let road = self.road
+        DispatchQueue.global().async {
+            let (_, out) = self.tool(["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--quote", "--road", road, "--json"])
+            let r = self.result(out)
+            DispatchQueue.main.async {
+                if self.quoting == file { self.quoting = nil }
+                self.quotes[file] = Quote(credits: r?["credits"] as? Double, balance: r?["balance"] as? Double,
+                                          error: r == nil ? "no answer from voice_swap.py" : r?["error"] as? String,
+                                          notes: r?["notes"] as? [String] ?? [], road: road)
+            }
+        }
+    }
+
+    var approveTitle: String {
+        guard !whole else { return "APPROVE (one line at a time)" }
+        guard clip != nil else { return "APPROVE · no clip for this line" }
+        guard let f = selected else { return "APPROVE" }
+        if phase == .sending { return "SENDING…" }
+        if quoting == f { return "APPROVE · quoting…" }
+        guard let q = quotes[f] else { return "APPROVE · no quote yet" }
+        guard let c = q.credits else { return "APPROVE · no quote (\(q.error ?? "unknown"))" }
+        return "APPROVE · \(fmt(c)) credits · " + (q.balance.map { "\(fmt($0)) left" } ?? "balance unknown")
+    }
+    var canApprove: Bool {
+        guard !whole, phase == .idle, clip != nil, let f = selected, let q = quotes[f], q.credits != nil, q.road == road else { return false }
+        return true
+    }
+
+    func approve(dryRun: Bool = false, again: Bool? = nil) {
+        guard canApprove, let e = episode, let f = selected, let t = takes.first(where: { $0.file == f }), let c = quotes[f]?.credits else { return }
+        let mark = takesDir + "/swapped/\(e.episode)_\(t.line)_t\(String(format: "%02d", t.take)).json"
+        var again = again ?? false
+        if FileManager.default.fileExists(atPath: mark) && !dryRun && !again {
+            let a = NSAlert()
+            a.messageText = "Take \(t.take) of \(t.line) was sent to Higgsfield before."
+            a.informativeText = "Send it again for about \(fmt(c)) credits?"
+            a.addButton(withTitle: "Send again"); a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            again = true
+        }
+        for i in takes.indices where takes[i].line == t.line { takes[i].chosen = takes[i].file == f }
+        writeTakes()
+        phase = .sending
+        status = dryRun ? "Dry run: checking everything up to the paid call…" : "Sending take \(t.take) to Higgsfield (\(fmt(c)) credits)…"
+        var args = ["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--spend", "--cap", String(c), "--road", road, "--json"]
+        if dryRun { args.append("--dry-run") }
+        if again { args.append("--again") }
+        DispatchQueue.global().async {
+            let (_, out) = self.tool(args) { l in
+                if l.hasPrefix("PROGRESS ") { let s = String(l.dropFirst(9)); DispatchQueue.main.async { self.status = s } }
+            }
+            let r = self.result(out)
+            DispatchQueue.main.async {
+                self.phase = .idle; self.job = nil
+                guard let r else { self.status = "The job ended without an answer: see production/logs/\(e.episode).log"; return }
+                let charged = r["charged"].map { "\($0)" } ?? "unknown"
+                if r["ok"] as? Bool == true, r["dry_run"] as? Bool == true {
+                    self.status = "Dry run passed: quote \(fmt(c)) credits, cap held, the paid call was NOT made. Charged: nothing."
+                } else if r["ok"] as? Bool == true, let p = r["result"] as? String {
+                    let v = r["version"].map { "\($0)" } ?? "?", left = r["balance_after"].map { "\($0)" } ?? "?"
+                    self.status = "New version v\(v) arrived. Charged \(charged) credits, \(left) left."
+                    self.clip?.versions.append(p); self.clip?.latest = p
+                    self.show(p); self.togglePlay()
+                } else {
+                    self.status = "Not done: \(r["error"] as? String ?? "unknown"). Charged: \(r["charged"] == nil || r["charged"] is NSNull ? "nothing" : charged + " credits")."
+                }
             }
         }
     }
 
     // MARK: the highlight (MA Reader's: the sentence yellow, the word red)
 
-    /// the word of the current line being said now: by the guide's word marks (playing, or as the pace light while
-    /// recording), else by the even pace of the shot; nil = no word lit
+    /// seconds into the line now (PLAY, LISTEN or the take), nil when nothing runs
+    private func lineTime(_ l: Line) -> Double? {
+        switch phase {
+        case .playing, .listening, .recording:
+            if whole, let first = episode?.lines.first?.start, let s = l.start { return elapsed - (s - first) }
+            if whole { return nil }
+            guard l.id == line?.id else { return nil }
+            return elapsed - ((clip != nil && !(phase == .recording && !pictureInTake)) ? offset : 0)
+        default: return nil
+        }
+    }
+
     func litWord(for l: Line) -> Int? {
         let n = l.text.split(separator: " ").count
-        guard n > 0 else { return nil }
-        var t: Double
-        if guidePlaying, !whole, l.id == line?.id { t = guideTime }
-        else if recording {
-            t = elapsed
-            if whole, let first = episode?.lines.first?.start, let s = l.start { t = elapsed - (s - first) }
-            else if whole { return nil }
-            if !whole && l.id != line?.id { return nil }
-        } else { return nil }
-        if t < 0 { return nil }
+        guard n > 0, let t = lineTime(l), t >= 0 else { return nil }
         if let g = guides[l.id], !g.words.isEmpty {
             let ms = t * 1000
             guard let i = g.words.lastIndex(where: { $0.s <= ms }) else { return 0 }
@@ -238,7 +534,6 @@ final class Rig: ObservableObject {
         return i < n ? i : nil
     }
 
-    /// whole-episode take: the line being spoken now by the shot timings
     var wholeLine: String? {
         guard whole, recording, let e = episode, let first = e.lines.first?.start else { return nil }
         return e.lines.last { ($0.start ?? 0) - first <= elapsed }?.id
@@ -265,7 +560,7 @@ final class Rig: ObservableObject {
         guard let e = episode else { return }
         try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
         var s = "# TAKES of \(e.episode) \"\(e.title)\", written by \(APP_NAME). One take per row, tab-separated. chosen = yes is the take\n"
-        s += "# tools/voice_swap.py puts on the video. The WAV files stay out of git (.gitignore); this index is committed.\n"
+        s += "# APPROVE sent (or the last one chosen). The WAV files stay out of git (.gitignore); this index is committed.\n"
         s += "file\tline\ttake\tseconds\ttarget\tpeak_dbfs\tchosen\tdate\tsource\n"
         for t in takes {
             s += [t.file, t.line, String(t.take), String(format: "%.2f", t.seconds), t.target.map { String(format: "%.2f", $0) } ?? "",
@@ -276,121 +571,16 @@ final class Rig: ObservableObject {
 
     var lineTakes: [Take] { takes.filter { $0.line == lineID } }
 
-    func choose(_ file: String? = nil) {
-        let id = lineID
-        guard let pick = file ?? lineTakes.last?.file else { status = "No take of this line yet."; return }
-        for i in takes.indices where takes[i].line == id { takes[i].chosen = takes[i].file == pick }
-        writeTakes()
-        if let t = takes.first(where: { $0.file == pick }) { status = "Chosen: \(id) take \(t.take) (\(String(format: "%.2f", t.seconds)) s)." }
-    }
-
-    func playTake(_ t: Take) {
-        guard !recording else { return }
-        if playingTake == t.file { stopTake(); return }
-        stopGuide(); stopTake()
-        guard let p = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: takesDir + "/" + t.file)) else { status = "\(t.file) cannot be played."; return }
-        takePlayer = p; p.play(); playingTake = t.file
-        startTick()
-    }
-    func stopTake() { takePlayer?.stop(); takePlayer = nil; playingTake = nil }
-
-    // MARK: recording through Sound Recorder (Mantra)'s door
-
-    func toggleRecord() { recording ? stopRecord() : startRecord() }
-
-    func startRecord(attempt: Int = 0) {
-        guard !recording, !starting, let e = episode, line != nil || whole else { return }
-        stopGuide(); stopTake()
-        if source == PATCHWORK && NSRunningApplication.runningApplications(withBundleIdentifier: patchApp.bundleID).isEmpty {
-            status = "Blue Cat's PatchWork is not open: MAGNETS opens it (or choose another source)."; return
-        }
-        let id = lineID
-        let n = (takes.filter { $0.line == id }.map(\.take).max() ?? 0) + 1
-        let file = "\(e.episode)_\(id)_t\(String(format: "%02d", n)).wav"
-        try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
-        var args: [String: Any] = ["out": takesDir + "/" + file, "gain_db": 0, "hold_voice": true]
-        let fn: String
-        if source == PATCHWORK { fn = "record.app"; args["bundle"] = patchApp.bundleID } else { fn = "record.input"; args["device"] = source }
-        starting = true
-        status = "Starting Sound Recorder…"
-        Door.call(fn, args) { r in
-            if r == nil, attempt == 0 {
-                // the recorder is not open: open it in the background and try once more
-                let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false
-                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: recorderApp.path), configuration: cfg) { _, _ in }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.starting = false; self.startRecord(attempt: 1) }
-                return
-            }
-            self.starting = false
-            guard let r, r["ok"] as? Bool == true else {
-                self.status = "Sound Recorder did not start: " + ((r?["message"] as? String) ?? "its door (127.0.0.1:\(Door.port)) does not answer"); return }
-            self.pending = (file, id, n, self.target)
-            self.recording = true; self.recStart = Date(); self.elapsed = 0
-            self.status = "● Recording \(id) take \(n)… R stops."
-            self.startTick()
-            self.watchRecorder()
-        }
-    }
-
-    /// v2: the recorder is asked twice a second while a take runs; a take it gave up on (the input did not open, the app
-    /// quit) ends here at once with its reason, instead of a red clock that records nothing
-    private func watchRecorder() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard self.recording, !self.stopping else { return }
-            Door.call("record.status", [:]) { r in
-                guard self.recording, !self.stopping else { return }
-                let job = r?["job"] as? [String: Any] ?? [:]
-                let state = job["state"] as? String ?? ""
-                if r == nil || state == "failed" || (state != "recording" && (r?["recording"] as? Bool) != true && self.elapsed > 2) {
-                    self.recording = false; self.pending = nil
-                    self.status = "The take stopped: " + ((job["error"] as? String) ?? (r == nil ? "Sound Recorder quit" : "Sound Recorder is not recording"))
-                    return
-                }
-                self.watchRecorder()
-            }
-        }
-    }
-
-    private var stopping = false
-
-    func stopRecord() {
-        guard recording else { return }
-        status = "Stopping…"
-        stopping = true
-        Door.call("record.stop", [:]) { _ in self.waitDone(tries: 60) }
-    }
-
-    private func waitDone(tries: Int) {
-        Door.call("record.status", [:]) { r in
-            let job = r?["job"] as? [String: Any] ?? [:]
-            let state = job["state"] as? String ?? ""
-            if state == "recording" || (r?["recording"] as? Bool == true), tries > 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.waitDone(tries: tries - 1) }; return
-            }
-            self.recording = false; self.stopping = false
-            guard let p = self.pending else { return }
-            self.pending = nil
-            if state == "done" {
-                let secs = (job["seconds"] as? Double) ?? self.elapsed
-                let peak = job["peak_dbfs"] as? Double
-                let f = DateFormatter(); f.dateFormat = "d.M.yyyy HH:mm"
-                self.takes.append(Take(file: p.file, line: p.line, take: p.take, seconds: secs, target: p.target, peak: peak, chosen: false,
-                                       date: f.string(from: Date()), source: self.source == PATCHWORK ? "PatchWork" : self.source))
-                self.writeTakes()
-                var s = "\(p.line) take \(p.take): \(String(format: "%.2f", secs)) s"
-                if let t = p.target { s += String(format: " of %.2f s", t) + (secs > t + 0.3 ? String(format: ", %.1f s OVER the shot", secs - t) : "") }
-                if let pk = peak { s += String(format: ", peak %.1f dBFS", pk) + (pk < -40 ? " (nearly silent: check PatchWork's input)" : "") }
-                self.status = s
-            } else {
-                self.status = "The take was not saved: " + ((job["error"] as? String) ?? "Sound Recorder gave no take")
-            }
-        }
-    }
-
-    // MARK: sources (PatchWork's own sound, or an input device by name)
+    // MARK: settings
 
     var sources: [String] { [PATCHWORK] + Rig.inputDevices() }
-    func setSource(_ s: String) { guard !recording else { return }; source = s; UserDefaults.standard.set(s, forKey: "source") }
+    func setSource(_ s: String) { guard !busy else { return }; source = s; UserDefaults.standard.set(s, forKey: "source") }
+    func setPictureInTake(_ on: Bool) { guard !busy else { return }; pictureInTake = on; UserDefaults.standard.set(on, forKey: "pictureInTake") }
+    func setRoad(_ r: String) {
+        guard !busy, ["A", "B", "C"].contains(r) else { return }
+        road = r; UserDefaults.standard.set(r, forKey: "road")
+        quotes = [:]; if let s = selected { quote(s) }
+    }
 
     static func inputDevices() -> [String] {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -411,21 +601,30 @@ final class Rig: ObservableObject {
         return names
     }
 
-    // MARK: the clock (guide, take playback, recording)
+    // MARK: the clock
 
     private func startTick() {
         tick?.invalidate()
         tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.guidePlaying {
-                if let p = self.player, p.isPlaying { self.guideTime = p.currentTime } else { self.stopGuide() }
+            if let s = self.t0 { self.elapsed = Date().timeIntervalSince(s) }
+            switch self.phase {
+            case .playing, .listening:
+                let videoOn = self.player.rate > 0
+                let audioOn = self.audio?.isPlaying ?? false
+                if !videoOn && !audioOn && self.elapsed > 0.6 + self.offset { self.stopAll() }
+            case .recording, .saving: break
+            default: self.tick?.invalidate(); self.tick = nil
             }
-            if self.playingTake != nil, !(self.takePlayer?.isPlaying ?? false) { self.stopTake() }
-            if self.recording, let s = self.recStart { self.elapsed = Date().timeIntervalSince(s) }
-            if !self.guidePlaying && self.playingTake == nil && !self.recording { self.tick?.invalidate(); self.tick = nil }
         }
     }
 }
+
+extension Phase {
+    var isCountdown: Bool { if case .countdown = self { return true }; return false }
+}
+
+func fmt(_ v: Double) -> String { v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v) }
 
 /// Sound Recorder (Mantra)'s door: JSON over HTTP on 127.0.0.1:8869 (its app/Door.swift). The answer comes on the main
 /// thread; nil = the door did not answer (the app is not open).

@@ -8,9 +8,11 @@ import Network
 //   GET  /takes[?episode=EP00]         the takes of the open (or named) episode, with the chosen ones
 //   POST /open {episode}               open an episode
 //   POST /line {line} | {whole:true}   choose a line, or the whole-episode take
-//   POST /listen                       play / stop the guide of the line
-//   POST /record/start, /record/stop   a take through Sound Recorder (Mantra)
-//   POST /choose {line?, file?}        mark a take as the chosen one (default: the last take of the line)
+//   POST /play                         1 the clip (with the guide voice when it has no sound), or stop
+//   POST /record/start, /record/stop   2 the countdown and the take through Sound Recorder (Mantra), Space's stop
+//   POST /listen, /take {file}         3 the take over the silent clip; which take
+//   POST /approve {dry_run} | {confirm:"spend"}   4 the Higgsfield job (dry_run stops before the paid call)
+//   POST /settings {picture_in_take, road}
 //   POST /magnets {on}                 PatchWork and Sound Recorder stuck to the window, or free
 //   POST /source {source}              "patchwork" or an input device's name
 /// an optional as JSON: the value, or null
@@ -76,7 +78,10 @@ final class Api {
                     "episode": j(r.episode?.episode), "title": j(r.episode?.title),
                     "line": r.lineID, "whole": r.whole, "target": j(r.target),
                     "lines": (r.episode?.lines ?? []).map { (l: Line) -> [String: Any] in ["id": l.id, "shot": l.shot, "text": l.text, "target": j(l.target), "mode": l.mode] },
-                    "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100, "guide_playing": r.guidePlaying,
+                    "phase": "\(r.phase)", "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100,
+                    "clip": j(r.clip?.path), "clip_seconds": j(r.clip?.seconds), "clip_versions": r.clip?.versions ?? [], "showing": j(r.showing),
+                    "selected_take": j(r.selected), "approve": r.approveTitle, "can_approve": r.canApprove,
+                    "picture_in_take": r.pictureInTake, "road": r.road,
                     "guides": Array(r.guides.keys).sorted(), "source": r.source, "magnets": r.magnetState, "status": r.status,
                     "takes_dir": r.takesDir]
         case "/episodes":
@@ -96,28 +101,39 @@ final class Api {
             guard let ep = a["episode"] as? String else { return ["ok": false, "message": "episode is required"] }
             r.open(ep); return ["ok": true, "message": "opening \(ep)"]
         case "/line":
-            if (a["whole"] as? Bool) == true { r.whole = true; return ["ok": true, "line": WHOLE] }
+            if (a["whole"] as? Bool) == true { r.setWhole(true); return ["ok": true, "line": WHOLE] }
             guard let id = a["line"] as? String, let i = r.episode?.lines.firstIndex(where: { $0.id == id }) else { return ["ok": false, "message": "no such line"] }
-            r.select(i); return ["ok": true, "line": id]
-        case "/listen":
-            r.toggleGuide(); return ["ok": true, "guide_playing": r.guidePlaying, "status": r.status]
+            r.selectLine(i); return ["ok": true, "line": id]
+        case "/play":
+            r.togglePlay(); return ["ok": true, "phase": "\(r.phase)"]
         case "/record/start":
-            guard !r.recording else { return ["ok": false, "message": "already recording"] }
-            r.startRecord(); return ["ok": true, "message": "starting; see /status"]
+            guard r.phase == .idle else { return ["ok": false, "message": "busy: \(r.phase)"] }
+            r.record(); return ["ok": true, "message": "countdown 5 to 0, then the take; see /status"]
         case "/record/stop":
-            guard r.recording else { return ["ok": false, "message": "not recording"] }
-            r.stopRecord(); return ["ok": true, "message": "stopping; see /takes"]
-        case "/choose":
-            if let id = a["line"] as? String, let i = r.episode?.lines.firstIndex(where: { $0.id == id }) { r.select(i) }
-            else if (a["line"] as? String) == WHOLE { r.whole = true }
-            r.choose(a["file"] as? String); return ["ok": true, "status": r.status]
+            guard r.phase == .recording else { return ["ok": false, "message": "not recording (\(r.phase))"] }
+            r.stopRecord(); return ["ok": true, "message": "saving; see /takes"]
+        case "/listen":
+            r.listen(); return ["ok": true, "phase": "\(r.phase)"]
+        case "/take":
+            guard let f = a["file"] as? String, let t = r.takes.first(where: { $0.file == f }) else { return ["ok": false, "message": "no such take file"] }
+            r.selectTake(t); return ["ok": true, "selected": f]
+        case "/approve":
+            // dry_run: true runs everything up to the paid call and stops (tests); without it this SPENDS the quoted credits
+            guard r.canApprove else { return ["ok": false, "message": r.approveTitle] }
+            let dry = (a["dry_run"] as? Bool) ?? false
+            if !dry && (a["confirm"] as? String) != "spend" { return ["ok": false, "message": "a real APPROVE from the API needs {\"confirm\":\"spend\"}"] }
+            r.approve(dryRun: dry, again: dry ? true : nil); return ["ok": true, "message": r.status, "price": r.approveTitle]
         case "/magnets":
             r.magnets((a["on"] as? Bool) ?? !r.snapped); return ["ok": true, "magnets": r.magnetState]
         case "/source":
             guard let s = a["source"] as? String else { return ["ok": false, "message": "source is required", "sources": r.sources] }
             r.setSource(s); return ["ok": true, "source": r.source]
+        case "/settings":
+            if let p = a["picture_in_take"] as? Bool { r.setPictureInTake(p) }
+            if let road = a["road"] as? String { r.setRoad(road) }
+            return ["ok": true, "picture_in_take": r.pictureInTake, "road": r.road]
         default:
-            return ["ok": false, "message": "GET /status /episodes /takes; POST /open /line /listen /record/start /record/stop /choose /magnets /source"]
+            return ["ok": false, "message": "GET /status /episodes /takes; POST /open /line /play /record/start /record/stop /listen /take /approve /magnets /source /settings"]
         }
     }
 }

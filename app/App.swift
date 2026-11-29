@@ -8,7 +8,7 @@ import SwiftUI
 // through its door, files each take under takes/<episode>/ with TAKES.txt, and holds PatchWork and the recorder at its
 // sides with the magnet (MANTRA_MANIFEST kits/snap-companion). A standard window; its X quits the app.
 
-let VERSION = 2
+let VERSION = 3
 let APP_NAME = "Teleprompter (Mantra)"
 
 @main
@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ n: Notification) {
-        if Rig.shared.recording { Door.call("record.stop", [:]) { _ in } ; Thread.sleep(forTimeInterval: 0.3) }
+        if Rig.shared.phase == .recording { Door.call("record.stop", [:]) { _ in }; Thread.sleep(forTimeInterval: 0.3) }
     }
 
     /// first start: the middle of the Mac's own screen (the BenQ is Marko's working screen), room left and right for the magnets
@@ -58,21 +58,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.setFrame(NSRect(x: s.midX - wd / 2, y: s.maxY - h - 20, width: wd, height: h), display: false)
     }
 
-    /// the tutorial keys (MANTRA_MANIFEST modules/tutorials.md): Space listen, ← → line, ↑ ↓ episode; R record, C choose
+    /// the keys (tutorials.md): Space play / stop (and stops a take: "When I'm done, I just press the space bar and we save the
+    /// file"), R record (the countdown), L listen to the take, ← → line, ↑ ↓ episode
     private func key(_ e: NSEvent) -> Bool {
         guard e.window === window, e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         let r = Rig.shared
         switch e.keyCode {
-        case 49: r.toggleGuide()                 // Space
-        case 123: r.step(-1)                     // ←
-        case 124: r.step(1)                      // →
-        case 126: r.episodeStep(1)               // ↑ next episode
-        case 125: r.episodeStep(-1)              // ↓ previous episode
+        case 49:                                   // Space
+            if r.phase == .recording { r.stopRecord() } else if r.phase.isCountdown { r.stopAll() } else { r.togglePlay() }
+        case 123: r.step(-1)
+        case 124: r.step(1)
+        case 126: r.episodeStep(1)
+        case 125: r.episodeStep(-1)
         default:
             switch e.charactersIgnoringModifiers?.lowercased() {
-            case "r": r.toggleRecord()
-            case "c": r.choose()
-            case "w": if !r.recording { r.whole.toggle() }
+            case "r": r.record()
+            case "l": r.listen()
             default: return false
             }
         }
