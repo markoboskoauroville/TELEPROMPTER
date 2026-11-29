@@ -131,7 +131,10 @@ final class SnapRig {
             let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersection(f).width > 80 && $0.visibleFrame.intersection(f).height > 40 }
             let ourScreen = window.screen ?? NSScreen.main
             let sameScreen = ourScreen.map { s in s.frame.contains(CGPoint(x: f.midX, y: f.midY)) } ?? true
-            if !onScreen || !sameScreen, let slot = slot(for: a.id, size: f.size) { setOther(a.id, w, slot); moved = true }
+            if !onScreen || !sameScreen, let slot = slot(for: a.id, size: f.size) {
+                setOther(a.id, w, slot)
+                if let g = otherRect(w) { moved = abs(g.minX - f.minX) > 2 || abs(g.minY - f.minY) > 2 }   // say "brought back" only when it moved
+            }
         }
         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
         NSRunningApplication.runningApplications(withBundleIdentifier: a.bundleID).first?.activate()
