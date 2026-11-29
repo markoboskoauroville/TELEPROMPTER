@@ -721,7 +721,7 @@ final class Rig: ObservableObject {
                     self.quote = EpisodeQuote(credits: r?["credits"] as? Double, balance: r?["balance"] as? Double, seconds: r?["seconds"] as? Double,
                                               billed: r?["seconds_billed"] as? Int, parts: r?["parts"] as? Int,
                                               error: r == nil ? "no answer from episode_generate.py" : r?["error"] as? String, res: res, road: road, voice: voice)
-                    self.status = self.quote?.error.map { "No price: \($0)" } ?? "Every line approved. GENERATE CLIP shows the price."
+                    self.status = self.quote?.error.map { "No price: \($0)" } ?? ("Every line approved. GENERATE CLIP shows the price." + (how.contains("normalised") ? " Joined " + how + "." : ""))
                 }
             }
         }
@@ -730,7 +730,11 @@ final class Rig: ObservableObject {
             try? FileManager.default.removeItem(atPath: out)
             Door.call("takes.export", ["paths": files, "out": out, "gap_ms": 0], timeout: 60) { r in
                 if r?["ok"] as? Bool == true, let f = r?["file"] as? String {
-                    quoteIt(f, String(format: "by Sound Recorder, takes.export, %.2f s", r?["seconds"] as? Double ?? 0))
+                    // v16 (Sound Recorder v28): from_app lists takes he normalised in the recorder's window; the stitch uses
+                    // the WAV files on disk, which stay as recorded: said in the status, never hidden
+                    let fromApp = (r?["from_app"] as? [String]) ?? []
+                    let note = fromApp.isEmpty ? "" : "; \(fromApp.count) take(s) were normalised in Sound Recorder's window (\(fromApp.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))): the files as recorded are used"
+                    quoteIt(f, String(format: "by Sound Recorder, takes.export, %.2f s", r?["seconds"] as? Double ?? 0) + note)
                 } else {
                     let why = r?["message"] as? String ?? "no answer"
                     self.localStitch(e.episode, out) { f, how in quoteIt(f, how + "; Sound Recorder's takes.export said: " + why) }

@@ -8,7 +8,7 @@ import SwiftUI
 // through its door, files each take under takes/<episode>/ with TAKES.txt, and holds PatchWork and the recorder at its
 // sides with the magnet (MANTRA_MANIFEST kits/snap-companion). A standard window; its X quits the app.
 
-let VERSION = 15
+let VERSION = 16
 let APP_NAME = "Teleprompter (Mantra)"
 
 @main

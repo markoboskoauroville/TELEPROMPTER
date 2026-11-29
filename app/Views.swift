@@ -61,6 +61,7 @@ struct PrompterView: View {
                 controls
                 generateButton
                 Text(rig.status).font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
+                keyLine
                 if !rig.magnetText.isEmpty { Text(rig.magnetText).font(.system(size: 11)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true) }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
@@ -71,6 +72,36 @@ struct PrompterView: View {
         .background(Ink.ground)
         .foregroundStyle(Ink.text)
         .onAppear { rig.loadEpisodes() }
+    }
+
+    // MARK: v16, the keys on the screen, always (Marko 29.11.2026: "Please always write on the screen keyboard shortcuts so I
+    // can refresh my memory"): exactly the keys that work now; narrower windows drop the words before the keys
+
+    var keyPairs: [(String, String)] {
+        switch rig.phase {
+        case .recording: return [("Space", "stop and save"), ("Esc Esc", "throw the take away")]
+        case .saving: return [("", "saving the take…")]
+        case .countdown: return [("Space", "stop the countdown"), ("Esc", "stop the countdown")]
+        case .stitching, .generating: return [("", "working: the keys wait")]
+        case .listening: return [("Space", "pause"), ("L", "stop"), ("↓", "next"), ("↑", "previous"), ("[ ]", "takes")]
+        case .playing: return [("Space", "pause"), ("←", "repeat"), ("↓", "next"), ("↑", "previous"), ("R", "record"), ("L", "listen"), ("A", "approve"), ("[ ]", "takes")]
+        case .paused: return [("Space", "play"), ("←", "repeat"), ("↓", "next"), ("↑", "previous"), ("R", "record"), ("L", "listen"), ("A", "approve"), ("[ ]", "takes")]
+        case .idle: return [("↓", "next"), ("↑", "previous"), ("←", "repeat"), ("Space", "play"), ("R", "record"), ("L", "listen"), ("A", "approve"), ("[ ]", "takes")]
+        }
+    }
+
+    var keyLine: some View {
+        let full = keyPairs.map { $0.0.isEmpty ? $0.1 : "\($0.0) \($0.1)" }.joined(separator: " · ")
+        let keys = keyPairs.map { $0.0.isEmpty ? $0.1 : $0.0 }.joined(separator: " ")
+        return ViewThatFits(in: .horizontal) {
+            Text(full).lineLimit(1).fixedSize()
+            Text(keys).lineLimit(1).fixedSize()
+            Text(keys).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Ink.dim)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .accessibilityLabel("Keys: " + full)
+        .accessibilityIdentifier("keys")
     }
 
     // MARK: the top row
@@ -231,7 +262,7 @@ struct PrompterView: View {
         HStack(spacing: 22) {
             tButton("play.fill", on: rig.phase == .playing, label: "Play", id: "play") { rig.play() }.help("Play (Space); ← from the beginning")
             tButton("pause.fill", on: rig.phase == .paused, label: "Pause", id: "pause") { rig.pause() }.help("Pause (Space)")
-            tButton("repeat", on: rig.loop, label: rig.loop ? "Repeat on" : "Repeat off", id: "repeat") { rig.toggleRepeat() }
+            tButton("repeat", on: rig.loop, label: rig.loop ? "Repeat on" : "Repeat off", id: "repeat") { rig.toggleRepeat() }.help("Repeat the sentence (← plays it again from the beginning)")
             // v14: the camera (quiet, the weight of the gear): another picture for this frame; right click: the picture before
             Button(action: { rig.choosePicture() }) {
                 Image(systemName: "camera").font(.system(size: 13, weight: .regular)).foregroundStyle(Ink.dim).frame(width: 24, height: 24)
@@ -415,13 +446,14 @@ struct PrompterView: View {
     var controls: some View {
         HStack(spacing: 12) {
             Spacer(minLength: 0)
-            step(1, rig.phase == .recording ? "STOP" : (rig.phase.isCountdown ? "…" : "RECORD"), on: rig.phase == .recording || rig.phase.isCountdown, colour: Ink.red, id: "record") { rig.record() }
+            step(1, rig.phase == .recording ? "STOP · Space" : (rig.phase.isCountdown ? "…" : "RECORD · R"), on: rig.phase == .recording || rig.phase.isCountdown, colour: Ink.red, id: "record") { rig.record() }
                 .help("R: countdown, then record this sentence; Space stops and saves; Esc twice throws the take away")
                 .disabled(!(rig.phase == .idle || rig.phase == .playing || rig.phase == .paused || rig.phase == .recording || rig.phase.isCountdown))
-            step(2, rig.phase == .listening ? "STOP" : "LISTEN", on: rig.phase == .listening, colour: Ink.green, id: "listen") { rig.listen() }
+            step(2, rig.phase == .listening ? "STOP · L" : "LISTEN · L", on: rig.phase == .listening, colour: Ink.green, id: "listen") { rig.listen() }
                 .help("L: the selected take of this sentence; Space pauses")
                 .disabled(rig.selected == nil || rig.recording || rig.phase.isCountdown || rig.phase == .generating)
-            step(3, "APPROVE", on: rig.lineTakes.contains { $0.chosen && $0.file == rig.selected }, colour: Ink.green, id: "approve") { rig.approve() }
+            step(3, "APPROVE · A", on: rig.lineTakes.contains { $0.chosen && $0.file == rig.selected }, colour: Ink.green, id: "approve") { rig.approve() }
+                .help("A: this take becomes the sentence's approved one")
                 .disabled(rig.selected == nil || rig.busy)
             Spacer(minLength: 0)
         }
