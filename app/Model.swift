@@ -75,7 +75,7 @@ let BLACKHOLE = "BlackHole 2ch"
 let VOICES = ["wyatt_32", "hugh_32", "dominic_32"]
 // Sound Recorder above, PatchWork below, on the teleprompter's right by default (kits/snap-companion)
 let recorderApp = SnapRig.App(id: "recorder", bundleID: "community.auroville.mantrasoundrecorder", path: "/Applications/Sound Recorder (Mantra).app",
-                              name: "Sound Recorder (Mantra)", minSize: CGSize(width: 600, height: 520))
+                              name: "Sound Recorder (Mantra)", minSize: CGSize(width: 600, height: 440))   // v13: its remote-mode minimum (v24+: 440 pt, shown at most 580)
 let patchApp = SnapRig.App(id: "patchwork", bundleID: "com.bluecataudio.blue-cat-s-patchwork", path: "/Applications/Blue Cat's PatchWork.app",
                            name: "Blue Cat's PatchWork", minSize: nil)
 
@@ -179,13 +179,16 @@ final class Rig: ObservableObject {
     }
 
     /// remote mode: Sound Recorder's own record key is locked and every take comes from here; held by a call every 20 s
+    /// v13: our bundle (Sound Recorder ends remote mode when this app quits, matched by bundle) and the input device
+    var remoteArgs: [String: Any] { ["controller": "Teleprompter", "bundle": Bundle.main.bundleIdentifier ?? "community.auroville.teleprompter", "device": source] }
+
     func remoteStart() {
         guard doorFunctions.contains("remote.on") else { return }
-        Door.call("remote.on", ["controller": "Teleprompter"]) { r in self.remoteOn = (r?["ok"] as? Bool) == true }
+        Door.call("remote.on", self.remoteArgs) { r in self.remoteOn = (r?["ok"] as? Bool) == true }
         if keepAlive == nil {
             keepAlive = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
                 guard let self, self.remoteOn else { return }
-                Door.call("remote.on", ["controller": "Teleprompter"]) { r in self.remoteOn = (r?["ok"] as? Bool) == true }
+                Door.call("remote.on", self.remoteArgs) { r in self.remoteOn = (r?["ok"] as? Bool) == true }
             }
         }
     }

@@ -68,6 +68,9 @@ print("      1512 x 982 with the recorder's minimum 520 pt: fits=\(d2.fits) \(d2
 let smallRec = SnapWin(size: CGSize(width: 720, height: 540), min: CGSize(width: 600, height: 400))
 let d3 = SnapGeometry.defaultArrangement(visible: mac, host: tp, top: smallRec, bottom: patchwork)
 check(d3.fits && SnapGeometry.inside(Array(d3.frames.values), mac) && !SnapGeometry.overlapping(Array(d3.frames.values)), "1512 x 982, a recorder that shrinks to 400 pt: inside, no overlap")
+let remoteRec = SnapWin(size: CGSize(width: 783, height: 580), min: CGSize(width: 600, height: 440))   // Sound Recorder in remote mode (v24+)
+let d5 = SnapGeometry.defaultArrangement(visible: CGRect(x: 0, y: 0, width: 1512, height: 982), host: tp, top: remoteRec, bottom: patchwork)
+check(d5.fits && SnapGeometry.inside(Array(d5.frames.values), CGRect(x: 0, y: 0, width: 1512, height: 982)) && !SnapGeometry.overlapping(Array(d5.frames.values)), "1512 x 982, Sound Recorder in remote mode (min 440 pt): the column fits, no overlap")
 let offset = CGRect(x: 2560, y: 180, width: 1512, height: 982)    // a second screen right of the main one
 let d4 = SnapGeometry.defaultArrangement(visible: offset, host: tp, top: smallRec, bottom: patchwork)
 check(d4.fits && SnapGeometry.inside(Array(d4.frames.values), offset), "a screen not at the origin: inside it")
