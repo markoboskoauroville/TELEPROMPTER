@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreAudio
+import UniformTypeIdentifiers
 
 // v10 (29.11.2026): recording line by line over a STILL IMAGE. Marko: "I need just a player for a basic image because we
 // are always creating for static image. On every line, I want to have the image displayed. The image is not disappearing.
@@ -98,6 +99,9 @@ final class Rig: ObservableObject {
     @Published var magnetText = ""
     @Published var frame: String?                   // the still on screen: stays until a line has another one
     @Published var frameNote = ""
+    @Published var frameRow: String?                // v14: the FRAMES.txt row id the still on screen comes from (S4, ALL)
+    @Published var frameSize = ""                   // "1024 × 1536 (not 9:16)" when it is not 9:16, else empty
+    @Published var repoNote = ""                    // a small word when the reels repository could not be updated
     @Published var loop = false                     // repeat
     @Published var selected: String?                // the take LISTEN plays and APPROVE marks
     @Published var quote: EpisodeQuote?
@@ -238,7 +242,25 @@ final class Rig: ObservableObject {
         return try? JSONSerialization.jsonObject(with: Data(l.dropFirst(7).utf8)) as? [String: Any]
     }
 
+    /// v14: a quiet `git pull --ff-only` of the reels repository (frames made in another session appear); never blocks the
+    /// window, never fails loudly: a small word when it could not
+    func pullRepo(_ then: (() -> Void)? = nil) {
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = ["-C", self.repo, "pull", "--ff-only", "-q"]
+            p.standardOutput = Pipe(); p.standardError = Pipe()
+            var ok = false
+            if (try? p.run()) != nil { p.waitUntilExit(); ok = p.terminationStatus == 0 }
+            DispatchQueue.main.async { self.repoNote = ok ? "" : "repo not updated"; then?() }
+        }
+    }
+
     func loadEpisodes() {
+        pullRepo { self.listEpisodes() }
+    }
+
+    private func listEpisodes() {
         DispatchQueue.global().async {
             let list = self.data(["episode_lines.py", "--list", "--json"]).flatMap { try? JSONDecoder().decode([EpisodeRef].self, from: $0) } ?? []
             DispatchQueue.main.async {
@@ -247,6 +269,45 @@ final class Rig: ObservableObject {
                 let last = UserDefaults.standard.string(forKey: "episode") ?? list[0].episode
                 self.open(list.first { $0.episode == last }?.episode ?? list[0].episode)
             }
+        }
+    }
+
+    /// his choice in the menu: the repository pulled first (quietly), then the episode
+    func choose(_ id: String) {
+        guard !busy else { return }
+        pullRepo { self.open(id) }
+    }
+
+    /// v14: the open episode read again where he is (same line): a frame or a text changed elsewhere
+    func refreshInPlace() {
+        guard let e = episode else { return }
+        let keep = lineID
+        DispatchQueue.global().async {
+            guard let d = self.data(["episode_lines.py", "--json", e.episode]), let n = try? JSONDecoder().decode(Episode.self, from: d) else { return }
+            DispatchQueue.main.async {
+                guard self.episode?.episode == n.episode else { return }
+                self.episode = n
+                self.index = n.lines.firstIndex { $0.id == keep } ?? min(self.index, max(0, n.lines.count - 1))
+                self.readTakes(); self.readGuides(); self.findClips()
+                self.setEpisodeFrame(n)
+                if let f = self.frameFor(n.episode, self.lineID) { self.setFrame(f, row: self.lineID) }
+            }
+        }
+    }
+
+    private func setEpisodeFrame(_ e: Episode) {
+        if let f = frameFor(e.episode, "ALL") { setFrame(f, row: "ALL"); return }
+        if let l = e.lines.first(where: { frameFor(e.episode, $0.id) != nil }), let f = frameFor(e.episode, l.id) { setFrame(f, row: l.id); return }
+        frame = nil; frameRow = nil; frameSize = ""
+        frameNote = "The reference frame of \(e.episode) is not made yet (production/frames/FRAMES.txt)."
+    }
+
+    private func setFrame(_ path: String, row: String) {
+        frame = path; frameRow = row; frameNote = ""
+        frameSize = ""
+        if let rep = NSImageRep(contentsOfFile: path), rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            let r = Double(rep.pixelsWide) / Double(rep.pixelsHigh)
+            if abs(r - 9.0 / 16.0) > 0.01 { frameSize = "\(rep.pixelsWide) × \(rep.pixelsHigh) (not 9:16, shown whole)" }
         }
     }
 
@@ -262,8 +323,7 @@ final class Rig: ObservableObject {
                 self.readTakes(); self.readGuides(); self.findClips()
                 self.quote = nil; self.showing = nil
                 // the still: the episode's frame (FRAMES.txt row "<EP> ALL"), else the first line that has one
-                self.frame = self.frameFor(e.episode, "ALL") ?? e.lines.lazy.compactMap { self.frameFor(e.episode, $0.id) }.first
-                self.frameNote = self.frame == nil ? "The reference frame of \(e.episode) is not made yet (production/frames/FRAMES.txt, row \"\(e.episode) ALL <path>\")." : ""
+                self.setEpisodeFrame(e)
                 let saved = UserDefaults.standard.string(forKey: "line." + e.episode)
                 self.index = e.lines.firstIndex { $0.id == saved } ?? 0
                 self.lineChanged(play: false)
@@ -300,14 +360,63 @@ final class Rig: ObservableObject {
     func step(_ d: Int) { selectLine(index + d) }
     func episodeStep(_ d: Int) {
         guard !busy, let e = episode, let i = episodes.firstIndex(where: { $0.episode == e.episode }) else { return }
-        let j = min(max(0, i + d), episodes.count - 1)
-        if j != i { open(episodes[j].episode) }
+        var j = i + d
+        while j >= 0 && j < episodes.count && episodes[j].lines == 0 { j += d }    // episodes without a script are skipped
+        if j >= 0 && j < episodes.count && j != i { choose(episodes[j].episode) }
+    }
+
+    // MARK: v14, the camera: his own picture as the live frame (tools/frame_set.py: copied, FRAMES.txt, committed, pushed)
+
+    /// the row a new picture replaces: the one on screen, else the current line's
+    var cameraRow: String { frameRow ?? lineID }
+
+    func choosePicture() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.image]
+        p.allowsMultipleSelection = false
+        p.message = "A picture for \(episode?.episode ?? "") \(cameraRow): it becomes the frame on screen and the one GENERATE CLIP sends."
+        guard p.runModal() == .OK, let u = p.url else { return }
+        setPicture(u.path)
+    }
+
+    /// a picture (chosen, dropped, or from the API) as the live frame of an episode row; the episode he is on stays
+    func setPicture(_ path: String, episode ep: String? = nil, row: String? = nil, done: (([String: Any]?) -> Void)? = nil) {
+        guard let cur = episode?.episode ?? ep else { return }
+        let e = ep ?? cur, id = row ?? (e == cur ? cameraRow : "ALL")
+        status = "New picture for \(e) \(id)…"
+        DispatchQueue.global().async {
+            let (_, s) = self.tool(["frame_set.py", e, id, "--path", path, "--json"])
+            let r = self.result(s)
+            DispatchQueue.main.async { self.frameChanged(r, e, id); done?(r) }
+        }
+    }
+
+    func previousPicture(episode ep: String? = nil, row: String? = nil, done: (([String: Any]?) -> Void)? = nil) {
+        guard let cur = episode?.episode ?? ep else { return }
+        let e = ep ?? cur, id = row ?? (e == cur ? cameraRow : "ALL")
+        DispatchQueue.global().async {
+            let (_, s) = self.tool(["frame_set.py", e, id, "--previous", "--json"])
+            let r = self.result(s)
+            DispatchQueue.main.async { self.frameChanged(r, e, id); done?(r) }
+        }
+    }
+
+    private func frameChanged(_ r: [String: Any]?, _ e: String, _ id: String) {
+        guard let r, r["ok"] as? Bool == true, let f = r["frame"] as? String else {
+            status = "The picture was not set: " + (r?["error"] as? String ?? "frame_set.py gave no answer"); return }
+        let pushed = r["pushed"] as? Bool == true
+        repoNote = pushed ? "" : "not pushed"
+        if e == episode?.episode {                      // refreshed in place: the same episode, the same line
+            setFrame(f, row: id)
+            if allApproved { allApprovedChanged() }
+        }
+        status = "\(e) \(id): \((f as NSString).lastPathComponent) is the frame now" + (pushed ? " (saved to GitHub)." : " (here only: not pushed).")
     }
 
     private func lineChanged(play: Bool) {
         stopPlayback()
         showing = nil
-        if let e = episode, let f = frameFor(e.episode, lineID) { frame = f; frameNote = "" }   // else the last still stays
+        if let e = episode, let f = frameFor(e.episode, lineID) { setFrame(f, row: lineID) }   // else the last still stays
         selected = lineTakes.last { $0.chosen }?.file ?? lineTakes.last?.file
         if play { playGuide() }
     }
@@ -320,7 +429,8 @@ final class Rig: ObservableObject {
         var g: [String: Guide] = [:]
         for l in episode?.lines ?? [] {
             if let d = FileManager.default.contents(atPath: guidePath(l.id) + ".json"), let x = try? JSONDecoder().decode(Guide.self, from: d),
-               FileManager.default.fileExists(atPath: guidePath(l.id) + ".wav"), (x.voice ?? "wyatt_32") == guideVoice { g[l.id] = x }
+               FileManager.default.fileExists(atPath: guidePath(l.id) + ".wav"), (x.voice ?? "wyatt_32") == guideVoice,
+               x.text == l.text { g[l.id] = x }       // v14: a line rewritten in the episode file makes its guide again
         }
         guides = g
     }
@@ -744,6 +854,12 @@ final class Rig: ObservableObject {
 
 extension Phase {
     var isCountdown: Bool { if case .countdown = self { return true }; return false }
+}
+
+/// "series_2_five_elements_garden" → "Five Elements Garden"
+func seriesName(_ s: String) -> String {
+    let parts = s.split(separator: "_").dropFirst(2)
+    return parts.isEmpty ? s : parts.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
 }
 
 func fmt(_ v: Double) -> String { v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v) }

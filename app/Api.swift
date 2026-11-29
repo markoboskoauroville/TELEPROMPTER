@@ -6,7 +6,9 @@ import Network
 //   GET  /status                       version, episode, line, phase, frame, takes approved, the GENERATE price, settings,
 //                                      Sound Recorder's door functions, remote mode, magnets, status text
 //   GET  /episodes, /takes[?episode=], /companions
-//   POST /open {episode}; /line {line, play?} (a click on a line: its guide plays at once)
+//   POST /open {episode} (changes his episode: only when asked); /reload (his episode read again in place, same line)
+//   POST /frame {episode, shot?, path} | {episode, shot?, previous: true}   a picture as the live frame (never moves him)
+//   POST /line {line, play?} (a click on a line: its guide plays at once)
 //   POST /play, /pause, /repeat {on?}      the three player controls
 //   POST /record/start (countdown, then the take through Sound Recorder's door), /record/stop (= Space: saves the take)
 //   POST /listen, /take {file}, /approve {file?}    the take of the line, its approval
@@ -77,7 +79,7 @@ final class Api {
                     "episode": j(r.episode?.episode), "title": j(r.episode?.title), "line": r.lineID, "target": j(r.line?.target),
                     "lines": (r.episode?.lines ?? []).map { (l: Line) -> [String: Any] in ["id": l.id, "shot": l.shot, "text": l.text, "target": j(l.target), "mode": l.mode] },
                     "phase": "\(r.phase)", "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100, "repeat": r.loop,
-                    "frame": j(r.frame), "frame_note": r.frameNote, "showing": j(r.showing), "clips": r.clips,
+                    "frame": j(r.frame), "frame_row": j(r.frameRow), "frame_size": r.frameSize, "frame_note": r.frameNote, "repo_note": r.repoNote, "showing": j(r.showing), "clips": r.clips,
                     "selected_take": j(r.selected), "approved": r.approvedCount, "all_approved": r.allApproved,
                     "generate": r.generateTitle, "can_generate": r.canGenerate,
                     "settings": ["resolution": r.res, "road": r.road, "source": r.source, "guide_voice": r.guideVoice, "countdown": r.countdownLength],
@@ -147,6 +149,17 @@ final class Api {
             // the same as a click on the yellow word: a fresh check, then the system request and the pane
             let p = (a["name"] as? String) ?? "Accessibility"
             r.openPermission(p); return ["ok": true, "missing": r.missing]
+        case "/frame":
+            // v14: a picture as the live frame of an episode row ({episode, shot?, path}) or the one before ({previous: true});
+            // the episode and line he is on never change; his own episode refreshes in place
+            guard let ep = (a["episode"] as? String) ?? r.episode?.episode else { return ["ok": false, "message": "episode is required"] }
+            let row = a["shot"] as? String
+            if (a["previous"] as? Bool) == true { r.previousPicture(episode: ep, row: row); return ["ok": true, "message": "going back; see /status status"] }
+            guard let path = a["path"] as? String else { return ["ok": false, "message": "path (a picture) or previous: true is required"] }
+            r.setPicture(path, episode: ep, row: row); return ["ok": true, "message": "setting; see /status status"]
+        case "/reload":
+            // v14: his episode read again where he is (texts, frames, takes), the line kept; /open is only for changing episode
+            r.pullRepo { r.refreshInPlace() }; return ["ok": true, "message": "pulling and refreshing in place"]
         case "/settings":
             if let v = a["resolution"] as? String { r.setRes(v) }
             if let v = a["road"] as? String { r.setRoad(v) }
@@ -155,7 +168,7 @@ final class Api {
             if let v = a["countdown"] as? Int { r.setCountdown(v) }
             return ["ok": true, "resolution": r.res, "road": r.road, "source": r.source, "guide_voice": r.guideVoice, "countdown": r.countdownLength]
         default:
-            return ["ok": false, "message": "GET /status /episodes /takes /companions; POST /open /line /play /pause /repeat /record/start /record/stop /listen /take /approve /stitch /generate /settings /magnets /magnets/default /permission /front/recorder /front/patchwork"]
+            return ["ok": false, "message": "GET /status /episodes /takes /companions; POST /open /reload /frame /line /play /pause /repeat /record/start /record/stop /listen /take /approve /stitch /generate /settings /magnets /magnets/default /permission /front/recorder /front/patchwork"]
         }
     }
 }

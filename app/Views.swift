@@ -79,18 +79,22 @@ struct PrompterView: View {
     var header: some View {
         HStack(spacing: 10) {
             Menu {
+                // v14: every episode file of the three series, read from the reels repo (a new one appears by itself);
+                // an episode without spoken lines is shown but cannot be opened
                 ForEach(Array(Set(rig.episodes.map(\.series))).sorted(), id: \.self) { s in
-                    Section(s.replacingOccurrences(of: "_", with: " ")) {
+                    Section(seriesName(s)) {
                         ForEach(rig.episodes.filter { $0.series == s }) { e in
-                            Button("\(e.episode)  \(e.title)") { rig.open(e.episode) }
+                            Button("\(seriesName(s)) · \(e.episode) \(e.title)" + (e.lines == 0 ? " (no script yet)" : "")) { rig.choose(e.episode) }
+                                .disabled(e.lines == 0)
                         }
                     }
                 }
-            } label: { Text(rig.episode.map { "\($0.episode)  \($0.title)" } ?? "Episode").lineLimit(1) }
+            } label: { Text(rig.episode.map { "\(seriesName($0.series)) · \($0.episode) \($0.title)" } ?? "Episode").lineLimit(1) }
             .menuStyle(.borderlessButton).fixedSize()
             .disabled(rig.busy)
             .accessibilityLabel("Episode")
             Spacer(minLength: 4)
+            if !rig.repoNote.isEmpty { Text(rig.repoNote).font(.system(size: 11)).foregroundStyle(Ink.dim).help("The reels repository could not be pulled or pushed; the pictures still work here") }
             ForEach(rig.missing, id: \.self) { p in
                 Button(action: { rig.openPermission(p) }) {
                     Text(Permissions.word(p)).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(Ink.permission)
@@ -199,6 +203,9 @@ struct PrompterView: View {
                 Text(rig.frameNote.isEmpty ? "" : rig.frameNote).font(.system(size: 11)).foregroundStyle(Ink.dim)
                     .multilineTextAlignment(.center).padding(10)
             }
+            if rig.showing == nil && !rig.frameSize.isEmpty {
+                VStack { Spacer(); Text(rig.frameSize).font(.system(size: 10)).foregroundStyle(Ink.dim).padding(4) }
+            }
             if rig.phase == .recording {
                 VStack { HStack {
                     Text("● REC").font(.system(size: 14, weight: .heavy, design: .monospaced)).foregroundStyle(.white)
@@ -208,6 +215,14 @@ struct PrompterView: View {
         }
         .overlay(RoundedRectangle(cornerRadius: 4).stroke(rig.phase == .recording ? Ink.red : Color.clear, lineWidth: 4))
         .clipShape(RoundedRectangle(cornerRadius: 4))
+        // v14: a picture dropped on the still becomes the frame (as the camera does)
+        .onDrop(of: [.fileURL], isTargeted: nil) { items in
+            guard !rig.busy, let item = items.first else { return false }
+            _ = item.loadObject(ofClass: URL.self) { u, _ in
+                if let u, NSImage(contentsOf: u) != nil { DispatchQueue.main.async { rig.setPicture(u.path) } }
+            }
+            return true
+        }
     }
 
     /// play, pause, repeat: and that's all (Marko, 29.11.2026)
@@ -216,6 +231,18 @@ struct PrompterView: View {
             tButton("play.fill", on: rig.phase == .playing, label: "Play", id: "play") { rig.play() }
             tButton("pause.fill", on: rig.phase == .paused, label: "Pause", id: "pause") { rig.pause() }
             tButton("repeat", on: rig.loop, label: rig.loop ? "Repeat on" : "Repeat off", id: "repeat") { rig.toggleRepeat() }
+            // v14: the camera (quiet, the weight of the gear): another picture for this frame; right click: the picture before
+            Button(action: { rig.choosePicture() }) {
+                Image(systemName: "camera").font(.system(size: 13, weight: .regular)).foregroundStyle(Ink.dim).frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("Choose another picture…") { rig.choosePicture() }
+                Button("Previous picture") { rig.previousPicture() }
+            }
+            .help("Another picture for this frame (also by dropping it on the picture). Right click: the picture before.")
+            .accessibilityLabel("Choose another picture")
+            .accessibilityIdentifier("camera")
             if !rig.clips.isEmpty {
                 Button(action: { rig.showing == nil ? rig.showClip(rig.clips.last!) : rig.showStill() }) {
                     Text(rig.showing == nil ? "CLIP" : "STILL").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
