@@ -167,6 +167,12 @@ final class Rig: ObservableObject {
     func toggleMagnets() { magnetRig?.toggle(); magnetChanged() }
     func magnets(_ on: Bool) { if on != snapped { toggleMagnets() } }
     func defaultArrangement() { magnetRig?.defaultArrangement(); magnetChanged() }
+    /// v8: SOUND RECORDER / BLUE CAT: that companion's window to the front (started, reopened, put back beside us if lost)
+    func bring(_ id: String) {
+        let said = magnetRig?.bringToFront(id) { [weak self] s in self?.status = s; self?.magnetChanged() } ?? "no window rig"
+        status = said
+    }
+    func companionState(_ id: String) -> [String: Any] { magnetRig?.state(id) ?? [:] }
     var magnetState: [String: Any] {
         ["on": snapped, "attached": magnetRig?.attached ?? [], "accessibility": AXIsProcessTrusted(), "missing": missing, "text": magnetText]
     }

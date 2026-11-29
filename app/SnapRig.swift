@@ -94,6 +94,90 @@ final class SnapRig {
         applyDefault()
     }
 
+    // MARK: bring a companion to the front (works with the magnet on or off)
+
+    /// Marko, 29.11.2026: "give me buttons to call these windows ... If they are lost somewhere, I can just bring them to
+    /// the front." Not running: started. Running without a window: reopened (the Dock's reopen), which shows its window.
+    /// Its window off every screen, or on another display than ours: put back beside ours (its remembered slot, else the
+    /// default one). Then raised and its app activated. Returns what it did, in words.
+    @discardableResult
+    func bringToFront(_ id: String, done: ((String) -> Void)? = nil) -> String {
+        guard let a = apps.first(where: { $0.id == id }) else { return "no such companion" }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: a.bundleID).first
+        if running == nil || findWindow(a) == nil || !trusted {
+            let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: a.path), configuration: cfg) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.afterOpen(a, tries: 20, done: done) }
+            }
+            return running == nil ? "starting \(a.name)" : "reopening \(a.name)'s window"
+        }
+        let said = raise(a)
+        done?(said)
+        return said
+    }
+
+    private func afterOpen(_ a: App, tries: Int, done: ((String) -> Void)?) {
+        if trusted, findWindow(a) != nil { done?(raise(a)); return }
+        if !trusted { done?("\(a.name) opened (without Accessibility it cannot be placed)"); return }
+        guard tries > 0 else { done?("\(a.name) is open but shows no window"); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.afterOpen(a, tries: tries - 1, done: done) }
+    }
+
+    private func raise(_ a: App) -> String {
+        guard let w = findWindow(a) else { return "\(a.name) shows no window" }
+        if els[a.id] == nil { hold(a, w) } else { els[a.id] = w }
+        var moved = false
+        if let f = otherRect(w) {
+            let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersection(f).width > 80 && $0.visibleFrame.intersection(f).height > 40 }
+            let ourScreen = window.screen ?? NSScreen.main
+            let sameScreen = ourScreen.map { s in s.frame.contains(CGPoint(x: f.midX, y: f.midY)) } ?? true
+            if !onScreen || !sameScreen, let slot = slot(for: a.id, size: f.size) { setOther(a.id, w, slot); moved = true }
+        }
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+        NSRunningApplication.runningApplications(withBundleIdentifier: a.bundleID).first?.activate()
+        return moved ? "\(a.name) brought back beside the teleprompter and to the front" : "\(a.name) to the front"
+    }
+
+    /// where a companion belongs: its remembered link, else its place in the default arrangement (its own size kept)
+    private func slot(for id: String, size: CGSize) -> NSRect? {
+        if links.contains(where: { $0.child == id }), SnapGeometry.group(Self.host, links).contains(id) {
+            var sizes: [String: CGSize] = [id: size]
+            for (k, e) in els where k != id { if let f = otherRect(e) { sizes[k] = f.size } }
+            if let r = SnapGeometry.place(root: Self.host, frame: window.frame, sizes: sizes, links: links)[id] { return r }
+        }
+        guard apps.count >= 2 else { return nil }
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
+        func win(_ a: App) -> SnapWin {
+            let s = a.id == id ? size : (els[a.id].flatMap { otherRect($0)?.size } ?? a.minSize ?? CGSize(width: 600, height: 480))
+            return SnapWin(size: s, min: a.minSize ?? s, resizable: a.minSize != nil)
+        }
+        let r = SnapGeometry.defaultArrangement(visible: visible, host: SnapWin(size: window.frame.size, min: window.minSize),
+                                                top: win(apps[0]), bottom: win(apps[1]), ids: (Self.host, apps[0].id, apps[1].id))
+        guard let f = r.frames[id] else { return nil }
+        // the default arrangement may move the host: keep ours where it is and shift the slot with it
+        let dx = window.frame.minX - (r.frames[Self.host]?.minX ?? window.frame.minX)
+        let dy = window.frame.maxY - (r.frames[Self.host]?.maxY ?? window.frame.maxY)
+        var out = NSRect(x: f.minX + dx, y: f.maxY + dy - size.height, width: size.width, height: size.height)
+        if !visible.contains(out) {                         // never off the screen
+            out.origin.x = min(max(visible.minX, out.minX), visible.maxX - out.width)
+            out.origin.y = min(max(visible.minY, out.minY), visible.maxY - out.height)
+        }
+        return out
+    }
+
+    /// what the API and the buttons report: is the companion running, has it a window, where, and is it on a screen
+    func state(_ id: String) -> [String: Any] {
+        guard let a = apps.first(where: { $0.id == id }) else { return [:] }
+        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: a.bundleID).isEmpty
+        var out: [String: Any] = ["name": a.name, "running": running, "attached": isAttached(id)]
+        if let w = findWindow(a), let f = otherRect(w) {
+            out["window"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
+            out["on_screen"] = NSScreen.screens.contains { $0.visibleFrame.intersects(f) }
+            out["front"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == a.bundleID
+        } else { out["window"] = NSNull() }
+        return out
+    }
+
     // MARK: the windows
 
     private func open(_ a: App) {

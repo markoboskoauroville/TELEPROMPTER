@@ -13,7 +13,7 @@ import Network
 //   POST /listen, /take {file}         3 the take over the silent clip; which take
 //   POST /approve {dry_run} | {confirm:"spend"}   4 the Higgsfield job (dry_run stops before the paid call)
 //   POST /settings {picture_in_take, road, resolution}
-//   POST /magnets {on}, /magnets/default, /permission {name}  (the magnet, its default arrangement, the yellow word)
+//   POST /magnets {on}, /magnets/default, /permission {name}, /front/recorder, /front/patchwork; GET /companions  (the magnet, its default arrangement, the yellow word)
 //   POST /magnets {on}                 PatchWork and Sound Recorder stuck to the window, or free
 //   POST /source {source}              "patchwork" or an input device's name
 /// an optional as JSON: the value, or null
@@ -127,6 +127,12 @@ final class Api {
             r.approve(dryRun: dry, again: dry ? true : nil); return ["ok": true, "message": r.status, "price": r.approveTitle]
         case "/magnets":
             r.magnets((a["on"] as? Bool) ?? !r.snapped); return ["ok": true, "magnets": r.magnetState]
+        case "/front/recorder", "/front/patchwork":
+            // v8: the buttons SOUND RECORDER and BLUE CAT
+            let id = path.hasSuffix("recorder") ? recorderApp.id : patchApp.id
+            r.bring(id); return ["ok": true, "message": r.status]
+        case "/companions":
+            return ["ok": true, "recorder": r.companionState(recorderApp.id), "patchwork": r.companionState(patchApp.id)]
         case "/magnets/default":
             r.defaultArrangement(); return ["ok": true, "magnets": r.magnetState]
         case "/permission":

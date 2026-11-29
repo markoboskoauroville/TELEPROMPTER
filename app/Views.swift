@@ -18,27 +18,6 @@ enum Ink {
     static let permission = Color(red: 0.91, green: 0.639, blue: 0.239)  // #E8A33D, the permission word (swift-apps.md)
 }
 
-/// a horseshoe magnet, drawn (no symbol font needed): lit when attaching is on, dim when off
-struct MagnetGlyph: View {
-    let on: Bool
-    var body: some View {
-        Canvas { c, size in
-            let w = size.width, h = size.height, t = w * 0.26
-            var u = Path()
-            u.move(to: CGPoint(x: t / 2, y: 0))
-            u.addLine(to: CGPoint(x: t / 2, y: h - w / 2))
-            let r = (w - t) / 2, cx = w / 2, cy = h - w / 2, k: CGFloat = 0.5523 * r     // the bend: two quarter circles
-            u.addCurve(to: CGPoint(x: cx, y: cy + r), control1: CGPoint(x: cx - r, y: cy + k), control2: CGPoint(x: cx - k, y: cy + r))
-            u.addCurve(to: CGPoint(x: cx + r, y: cy), control1: CGPoint(x: cx + k, y: cy + r), control2: CGPoint(x: cx + r, y: cy + k))
-            u.addLine(to: CGPoint(x: w - t / 2, y: 0))
-            c.stroke(u, with: .color(on ? Ink.red : Ink.dim), style: StrokeStyle(lineWidth: t))
-            let tip = h * 0.22
-            c.fill(Path(CGRect(x: 0, y: 0, width: t, height: tip)), with: .color(on ? .white : Ink.dim.opacity(0.7)))
-            c.fill(Path(CGRect(x: w - t, y: 0, width: t, height: tip)), with: .color(on ? .white : Ink.dim.opacity(0.7)))
-        }
-    }
-}
-
 func secs(_ v: Double?) -> String { v.map { String(format: "%.1f s", $0) } ?? "–" }
 
 struct PlayerPane: NSViewRepresentable {
@@ -118,23 +97,42 @@ struct PrompterView: View {
                 .accessibilityIdentifier("permission-\(p)")
             }
             // the magnet: lit = windows attach when they touch; click = on / off; hold or its menu: default arrangement
-            // v7: a drawn view (a Menu label drops custom drawing on macOS): click = on / off, hold = default arrangement,
-            // right click = its menu
-            MagnetGlyph(on: rig.snapped).frame(width: 18, height: 18).padding(4).contentShape(Rectangle())
+            // v8: the companions called to the front (Marko: "If they are lost somewhere, I can just bring them to the front")
+            ViewThatFits(in: .horizontal) {
+                companionButtons(["SOUND RECORDER", "BLUE CAT"])
+                companionButtons(["RECORDER", "BLUE CAT"])
+                companionButtons(["REC", "BC"])
+            }
+            // the magnet (kits/snap-companion MagnetGlyph): outline = off, filled white = on; click on / off, hold default
+            MagnetGlyph(on: rig.snapped, ink: Ink.text).frame(width: 13, height: 15).padding(4).contentShape(Rectangle())
                 .onTapGesture { rig.toggleMagnets() }
                 .onLongPressGesture(minimumDuration: 0.7) { rig.defaultArrangement() }
                 .contextMenu {
                     Button(rig.snapped ? "Magnets off" : "Magnets on") { rig.toggleMagnets() }
                     Button("Default arrangement") { rig.defaultArrangement() }
                 }
-                .help(rig.snapped ? "Magnets on: Sound Recorder and PatchWork stick to any edge they touch (\(rig.attachedIDs.count) attached). Click: off. Hold: default arrangement."
-                                  : "Magnets off: the windows move freely. Click: on. Hold: default arrangement.")
+                .help(rig.snapped ? "Magnets on (\(rig.attachedIDs.count) attached). Click: off. Hold: default arrangement."
+                                  : "Magnets off. Click: on. Hold: default arrangement.")
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
                 .accessibilityLabel(rig.snapped ? "Magnets on" : "Magnets off")
                 .accessibilityIdentifier("magnets")
                 .accessibilityAction { rig.toggleMagnets() }
                 .accessibilityAction(named: "Default arrangement") { rig.defaultArrangement() }
+        }
+    }
+
+    func companionButtons(_ words: [String]) -> some View {
+        HStack(spacing: 10) {
+            ForEach(Array(zip([recorderApp.id, patchApp.id], words)), id: \.0) { id, w in
+                Button(action: { rig.bring(id) }) {
+                    Text(w).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim).lineLimit(1).fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help(id == patchApp.id ? "Bring Blue Cat's PatchWork to the front (starts it if needed)" : "Bring Sound Recorder (Mantra) to the front (starts it if needed)")
+                .accessibilityLabel(id == patchApp.id ? "Bring Blue Cat's PatchWork to the front" : "Bring Sound Recorder to the front")
+                .accessibilityIdentifier("front-" + id)
+            }
         }
     }
 
