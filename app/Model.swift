@@ -72,8 +72,11 @@ enum Phase: Equatable { case idle, playing, countdown(Int), recording, saving, l
 
 let WHOLE = "WHOLE"
 let PATCHWORK = "patchwork"
-let patchApp = SnapCompanion.App(bundleID: "com.bluecataudio.blue-cat-s-patchwork", path: "/Applications/Blue Cat's PatchWork.app", name: "Blue Cat's PatchWork")
-let recorderApp = SnapCompanion.App(bundleID: "community.auroville.mantrasoundrecorder", path: "/Applications/Sound Recorder (Mantra).app", name: "Sound Recorder (Mantra)")
+// v6: Sound Recorder above, PatchWork below, on the teleprompter's right by default (the order SnapRig's default uses)
+let recorderApp = SnapRig.App(id: "recorder", bundleID: "community.auroville.mantrasoundrecorder", path: "/Applications/Sound Recorder (Mantra).app",
+                              name: "Sound Recorder (Mantra)", minSize: CGSize(width: 600, height: 520))
+let patchApp = SnapRig.App(id: "patchwork", bundleID: "com.bluecataudio.blue-cat-s-patchwork", path: "/Applications/Blue Cat's PatchWork.app",
+                           name: "Blue Cat's PatchWork", minSize: nil)
 
 final class Rig: ObservableObject {
     static let shared = Rig()
@@ -89,7 +92,9 @@ final class Rig: ObservableObject {
     @Published var phase: Phase = .idle
     @Published var elapsed: Double = 0          // seconds into the take (recording) or into PLAY / LISTEN
     @Published var makingGuide = false
-    @Published var snapped = false
+    @Published var snapped = false               // the magnet is on (attaching allowed)
+    @Published var attachedIDs: [String] = []
+    @Published var missing: [String] = []        // permissions still off (kits/permissions): the yellow words
     @Published var magnetText = ""
     @Published var source: String = UserDefaults.standard.string(forKey: "source") ?? PATCHWORK
     /// classic ADR: the clip runs silently during the take so he speaks to the lips (default on; the APPROVE road keeps the
@@ -116,8 +121,7 @@ final class Rig: ObservableObject {
     private var tick: Timer?
     private var t0: Date?
     private var pending: (file: String, line: String, take: Int, target: Double?)?
-    private var patch: SnapCompanion?
-    private var recorder: SnapCompanion?
+    private var magnetRig: SnapRig?
     private var stopping = false
     private var job: Process?
 
@@ -127,17 +131,44 @@ final class Rig: ObservableObject {
     // MARK: the window and the magnets
 
     func attach(window: NSWindow) {
-        let t: (String?) -> Void = { [weak self] s in self?.magnetText = s ?? "" }
-        let c: () -> Void = { [weak self] in self?.snapped = (self?.patch?.isSnapped ?? false) || (self?.recorder?.isSnapped ?? false) }
-        patch = SnapCompanion(window: window, app: patchApp, side: .left, key: "snap.patchwork", tell: t, changed: c)
-        recorder = SnapCompanion(window: window, app: recorderApp, side: .right, key: "snap.recorder", tell: t, changed: c)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.patch?.restore(); self?.recorder?.restore() }
+        Permissions.needed = ["Accessibility"]
+        let r = SnapRig(window: window, apps: [recorderApp, patchApp], key: "magnets",
+                        tell: { [weak self] s in self?.magnetText = s ?? "" },
+                        changed: { [weak self] in self?.magnetChanged() })
+        magnetRig = r
+        missing = Permissions.missing
+        magnetChanged()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { r.restore() }
+        // the yellow word goes by itself when he switches Accessibility on; then the magnets take hold at once
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkPermissions() }
     }
 
-    func toggleMagnets() { if snapped { patch?.unsnap(); recorder?.unsnap() } else { patch?.snap(); recorder?.snap() } }
+    func checkPermissions() {
+        let now = Permissions.missing
+        guard now != missing else { return }
+        let gained = missing.contains("Accessibility") && !now.contains("Accessibility")
+        missing = now
+        if gained { magnetText = ""; magnetRig?.restore() }
+    }
+
+    /// the yellow word: a fresh check first (granted = it goes), else the system request and the Accessibility pane
+    func openPermission(_ p: String) {
+        checkPermissions()
+        guard missing.contains(p) else { return }
+        Permissions.open(p)
+    }
+
+    private func magnetChanged() {
+        snapped = magnetRig?.on ?? false
+        attachedIDs = magnetRig?.attached ?? []
+    }
+
+    /// the magnet: attaching on or off (never asks for a permission)
+    func toggleMagnets() { magnetRig?.toggle(); magnetChanged() }
     func magnets(_ on: Bool) { if on != snapped { toggleMagnets() } }
+    func defaultArrangement() { magnetRig?.defaultArrangement(); magnetChanged() }
     var magnetState: [String: Any] {
-        ["patchwork": patch?.isSnapped ?? false, "recorder": recorder?.isSnapped ?? false, "accessibility": AXIsProcessTrusted(), "text": magnetText]
+        ["on": snapped, "attached": magnetRig?.attached ?? [], "accessibility": AXIsProcessTrusted(), "missing": missing, "text": magnetText]
     }
 
     // MARK: episodes and lines
@@ -204,7 +235,8 @@ final class Rig: ObservableObject {
                 self.episode = e
                 UserDefaults.standard.set(id, forKey: "episode")
                 self.readTakes(); self.readGuides()
-                let first = e.lines.firstIndex { l in self.clipExists(e.episode, l.id) } ?? 0
+                let saved = UserDefaults.standard.string(forKey: "line." + e.episode)
+                let first = e.lines.firstIndex { $0.id == saved } ?? e.lines.firstIndex { l in self.clipExists(e.episode, l.id) } ?? 0
                 self.selectLine(first)
                 self.status = "\(e.episode) \(e.title): \(e.lines.count) lines, \(e.whole_words) words" + (e.whole_target.map { String(format: ", %.1f s spoken", $0) } ?? "")
             }
@@ -221,6 +253,7 @@ final class Rig: ObservableObject {
         guard !busy, let e = episode, !e.lines.isEmpty else { return }
         whole = false
         index = min(max(0, i), e.lines.count - 1)
+        if let id = line?.id { UserDefaults.standard.set(id, forKey: "line." + e.episode) }   // v6: the same line after a restart
         lineChanged()
     }
     func step(_ d: Int) { selectLine(index + d) }

@@ -15,6 +15,28 @@ enum Ink {
     static let red = Color(red: 0.886, green: 0.231, blue: 0.306)      // #e23b4e, MA Reader's word
     static let yellow = Color(red: 1.0, green: 0.851, blue: 0.231)     // #ffd93b, MA Reader's sentence
     static let yellowInk = Color(red: 0.063, green: 0.071, blue: 0.039) // #10120a
+    static let permission = Color(red: 0.91, green: 0.639, blue: 0.239)  // #E8A33D, the permission word (swift-apps.md)
+}
+
+/// a horseshoe magnet, drawn (no symbol font needed): lit when attaching is on, dim when off
+struct MagnetGlyph: View {
+    let on: Bool
+    var body: some View {
+        Canvas { c, size in
+            let w = size.width, h = size.height, t = w * 0.26
+            var u = Path()
+            u.move(to: CGPoint(x: t / 2, y: 0))
+            u.addLine(to: CGPoint(x: t / 2, y: h - w / 2))
+            let r = (w - t) / 2, cx = w / 2, cy = h - w / 2, k: CGFloat = 0.5523 * r     // the bend: two quarter circles
+            u.addCurve(to: CGPoint(x: cx, y: cy + r), control1: CGPoint(x: cx - r, y: cy + k), control2: CGPoint(x: cx - k, y: cy + r))
+            u.addCurve(to: CGPoint(x: cx + r, y: cy), control1: CGPoint(x: cx + k, y: cy + r), control2: CGPoint(x: cx + r, y: cy + k))
+            u.addLine(to: CGPoint(x: w - t / 2, y: 0))
+            c.stroke(u, with: .color(on ? Ink.red : Ink.dim), style: StrokeStyle(lineWidth: t))
+            let tip = h * 0.22
+            c.fill(Path(CGRect(x: 0, y: 0, width: t, height: tip)), with: .color(on ? .white : Ink.dim.opacity(0.7)))
+            c.fill(Path(CGRect(x: w - t, y: 0, width: t, height: tip)), with: .color(on ? .white : Ink.dim.opacity(0.7)))
+        }
+    }
 }
 
 func secs(_ v: Double?) -> String { v.map { String(format: "%.1f s", $0) } ?? "–" }
@@ -36,9 +58,9 @@ struct PrompterView: View {
     @EnvironmentObject var rig: Rig
     var body: some View {
         GeometryReader { geo in
-            let w = max(300, geo.size.width - 32)
-            let videoH = max(220, min(geo.size.height * 0.5, 480))
-            VStack(alignment: .leading, spacing: 10) {
+            let w = max(300, geo.size.width - 20)
+            let videoH = max(200, min(geo.size.height * 0.56, (w * 0.42) * 16 / 9))
+            VStack(alignment: .leading, spacing: 8) {
                 header
                 HStack(alignment: .top, spacing: 14) {
                     if !rig.whole { video.frame(width: videoH * 9 / 16, height: videoH) }
@@ -54,7 +76,7 @@ struct PrompterView: View {
                 controls
                 footer
             }
-            .padding(16)
+            .padding(.horizontal, 10).padding(.vertical, 8)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .clipped()
             .overlay(countdownOverlay)
@@ -85,12 +107,26 @@ struct PrompterView: View {
             .disabled(rig.busy)
             .accessibilityLabel("Line or whole episode")
             Spacer(minLength: 4)
-            Button(action: { rig.toggleMagnets() }) {
-                Text("MAGNETS").font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundStyle(rig.snapped ? Ink.green : Ink.dim)
+            // the yellow word while a permission is off (kits/permissions, swift-apps.md): a click = enable it
+            ForEach(rig.missing, id: \.self) { p in
+                Button(action: { rig.openPermission(p) }) {
+                    Text(Permissions.word(p)).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(Ink.permission)
+                }
+                .buttonStyle(.plain)
+                .help("\(p) is off: a click opens its switch in System Settings")
+                .accessibilityLabel("Permission \(p)")
+                .accessibilityIdentifier("permission-\(p)")
             }
-            .buttonStyle(.plain)
-            .help("Blue Cat's PatchWork on the left, Sound Recorder (Mantra) on the right, stuck to this window as one piece")
+            // the magnet: lit = windows attach when they touch; click = on / off; hold or its menu: default arrangement
+            Menu {
+                Button(rig.snapped ? "Magnets off" : "Magnets on") { rig.toggleMagnets() }
+                Button("Default arrangement") { rig.defaultArrangement() }
+            } label: {
+                MagnetGlyph(on: rig.snapped).frame(width: 18, height: 18)
+            } primaryAction: { rig.toggleMagnets() }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help(rig.snapped ? "Magnets on: Sound Recorder and PatchWork stick to any edge they touch (\(rig.attachedIDs.count) attached). Click: off. Hold: default arrangement."
+                              : "Magnets off: the windows move freely. Click: on.")
             .accessibilityLabel(rig.snapped ? "Magnets on" : "Magnets off")
             .accessibilityIdentifier("magnets")
         }

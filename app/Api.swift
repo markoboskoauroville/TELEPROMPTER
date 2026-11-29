@@ -13,6 +13,7 @@ import Network
 //   POST /listen, /take {file}         3 the take over the silent clip; which take
 //   POST /approve {dry_run} | {confirm:"spend"}   4 the Higgsfield job (dry_run stops before the paid call)
 //   POST /settings {picture_in_take, road, resolution}
+//   POST /magnets {on}, /magnets/default, /permission {name}  (the magnet, its default arrangement, the yellow word)
 //   POST /magnets {on}                 PatchWork and Sound Recorder stuck to the window, or free
 //   POST /source {source}              "patchwork" or an input device's name
 /// an optional as JSON: the value, or null
@@ -126,6 +127,12 @@ final class Api {
             r.approve(dryRun: dry, again: dry ? true : nil); return ["ok": true, "message": r.status, "price": r.approveTitle]
         case "/magnets":
             r.magnets((a["on"] as? Bool) ?? !r.snapped); return ["ok": true, "magnets": r.magnetState]
+        case "/magnets/default":
+            r.defaultArrangement(); return ["ok": true, "magnets": r.magnetState]
+        case "/permission":
+            // the same as a click on the yellow word: a fresh check, then the system request and the pane
+            let p = (a["name"] as? String) ?? "Accessibility"
+            r.openPermission(p); return ["ok": true, "missing": r.missing]
         case "/source":
             guard let s = a["source"] as? String else { return ["ok": false, "message": "source is required", "sources": r.sources] }
             r.setSource(s); return ["ok": true, "source": r.source]

@@ -16,6 +16,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Magnet geometry tests (kits/snap-companion)
+        run: mkdir -p build && swiftc -O app/SnapGeometry.swift tests/main.swift -o build/snaptest && build/snaptest
       - name: Build
         run: SIGN=- NO_INSTALL=1 ./build.sh
       - name: Pack
