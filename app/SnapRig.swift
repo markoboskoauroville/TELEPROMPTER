@@ -208,7 +208,14 @@ final class SnapRig {
             AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &sub)
             return (sub as? String) == (kAXStandardWindowSubrole as String) && axFrame(w) != nil
         }
-        return std.max { (axFrame($0).map { $0.width * $0.height } ?? 0) < (axFrame($1).map { $0.width * $0.height } ?? 0) }
+        // 29.11.2026: the app's own main window (titled with the app's name), never a plug-in's extra window such as
+        // PatchWork's "PRE 2 - Master Plan v1.5 (AU)", which was bigger and had been chosen by size; else the largest
+        let named = std.first { w in
+            var t: CFTypeRef?
+            AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t)
+            return (t as? String) == app.localizedName || (t as? String) == a.name
+        }
+        return named ?? std.max { (axFrame($0).map { $0.width * $0.height } ?? 0) < (axFrame($1).map { $0.width * $0.height } ?? 0) }
     }
 
     private func hold(_ a: App, _ w: AXUIElement) {
