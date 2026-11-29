@@ -118,17 +118,23 @@ struct PrompterView: View {
                 .accessibilityIdentifier("permission-\(p)")
             }
             // the magnet: lit = windows attach when they touch; click = on / off; hold or its menu: default arrangement
-            Menu {
-                Button(rig.snapped ? "Magnets off" : "Magnets on") { rig.toggleMagnets() }
-                Button("Default arrangement") { rig.defaultArrangement() }
-            } label: {
-                MagnetGlyph(on: rig.snapped).frame(width: 18, height: 18)
-            } primaryAction: { rig.toggleMagnets() }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help(rig.snapped ? "Magnets on: Sound Recorder and PatchWork stick to any edge they touch (\(rig.attachedIDs.count) attached). Click: off. Hold: default arrangement."
-                              : "Magnets off: the windows move freely. Click: on.")
-            .accessibilityLabel(rig.snapped ? "Magnets on" : "Magnets off")
-            .accessibilityIdentifier("magnets")
+            // v7: a drawn view (a Menu label drops custom drawing on macOS): click = on / off, hold = default arrangement,
+            // right click = its menu
+            MagnetGlyph(on: rig.snapped).frame(width: 18, height: 18).padding(4).contentShape(Rectangle())
+                .onTapGesture { rig.toggleMagnets() }
+                .onLongPressGesture(minimumDuration: 0.7) { rig.defaultArrangement() }
+                .contextMenu {
+                    Button(rig.snapped ? "Magnets off" : "Magnets on") { rig.toggleMagnets() }
+                    Button("Default arrangement") { rig.defaultArrangement() }
+                }
+                .help(rig.snapped ? "Magnets on: Sound Recorder and PatchWork stick to any edge they touch (\(rig.attachedIDs.count) attached). Click: off. Hold: default arrangement."
+                                  : "Magnets off: the windows move freely. Click: on. Hold: default arrangement.")
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(rig.snapped ? "Magnets on" : "Magnets off")
+                .accessibilityIdentifier("magnets")
+                .accessibilityAction { rig.toggleMagnets() }
+                .accessibilityAction(named: "Default arrangement") { rig.defaultArrangement() }
         }
     }
 
