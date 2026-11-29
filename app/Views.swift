@@ -324,7 +324,7 @@ struct PrompterView: View {
                                 Text(l.text).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 4)
                                 Text(secs(l.target)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim)
-                                takeMenu(l, mine, chosen).frame(width: 96, alignment: .trailing)
+                                takeMenu(l, mine, chosen).frame(minWidth: 96, alignment: .trailing)
                             }
                             .padding(.vertical, 3).padding(.horizontal, 6)
                             .background(i == rig.index ? Ink.panel : Color.clear)
@@ -345,7 +345,7 @@ struct PrompterView: View {
     /// (number, length, time, ✓ on the approved one), chooses one, or moves one to the Trash
     @ViewBuilder func takeMenu(_ l: Line, _ mine: [Take], _ chosen: Take?) -> some View {
         if mine.isEmpty {
-            Text("").frame(width: 96)
+            Text("").frame(width: 96)   // the same width with or without takes
         } else {
             let sorted = mine.sorted { $0.take < $1.take }
             let sel = sorted.first { $0.file == rig.selected } ?? chosen ?? sorted.last!
@@ -358,7 +358,7 @@ struct PrompterView: View {
                     ForEach(sorted) { t in Button("take \(t.take)\(t.chosen ? " (the approved one)" : "")") { rig.deleteTake(t) } }
                 }
             } label: {
-                Text("\(chosen != nil ? "✓ " : "")t\(sel.take) · \(mine.count) take\(mine.count == 1 ? "" : "s")")
+                Text("\(chosen != nil ? "✓ " : "")t\(sel.take) of \(mine.count)")
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(chosen != nil ? Ink.green : Ink.dim)
             }
             .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
