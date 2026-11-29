@@ -328,12 +328,35 @@ final class Rig: ObservableObject {
             self.recording = true; self.recStart = Date(); self.elapsed = 0
             self.status = "● Recording \(id) take \(n)… R stops."
             self.startTick()
+            self.watchRecorder()
         }
     }
+
+    /// v2: the recorder is asked twice a second while a take runs; a take it gave up on (the input did not open, the app
+    /// quit) ends here at once with its reason, instead of a red clock that records nothing
+    private func watchRecorder() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard self.recording, !self.stopping else { return }
+            Door.call("record.status", [:]) { r in
+                guard self.recording, !self.stopping else { return }
+                let job = r?["job"] as? [String: Any] ?? [:]
+                let state = job["state"] as? String ?? ""
+                if r == nil || state == "failed" || (state != "recording" && (r?["recording"] as? Bool) != true && self.elapsed > 2) {
+                    self.recording = false; self.pending = nil
+                    self.status = "The take stopped: " + ((job["error"] as? String) ?? (r == nil ? "Sound Recorder quit" : "Sound Recorder is not recording"))
+                    return
+                }
+                self.watchRecorder()
+            }
+        }
+    }
+
+    private var stopping = false
 
     func stopRecord() {
         guard recording else { return }
         status = "Stopping…"
+        stopping = true
         Door.call("record.stop", [:]) { _ in self.waitDone(tries: 60) }
     }
 
@@ -344,7 +367,7 @@ final class Rig: ObservableObject {
             if state == "recording" || (r?["recording"] as? Bool == true), tries > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.waitDone(tries: tries - 1) }; return
             }
-            self.recording = false
+            self.recording = false; self.stopping = false
             guard let p = self.pending else { return }
             self.pending = nil
             if state == "done" {
