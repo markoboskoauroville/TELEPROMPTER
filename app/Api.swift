@@ -12,6 +12,8 @@ import Network
 //   POST /play, /pause, /repeat {on?}      the three player controls
 //   POST /record/start (countdown, then the take through Sound Recorder's door), /record/stop (= Space: saves the take)
 //   POST /listen, /take {file}, /approve {file?}    the take of the line, its approval
+//   POST /key {key}                    the window's keys (down up left space escape r l a [ ]) through the same handler
+//   POST /take/import {line, path}, /take/delete {file}   a WAV as the next take (tests), a take to the Trash
 //   POST /stitch                       the approved takes joined (takes.export or tools/stitch_takes.py) and quoted
 //   POST /generate {dry_run:true} | {confirm:"spend"}   the clip from Higgsfield (dry_run stops before the paid call)
 //   POST /settings {resolution, road, source, guide_voice, countdown}
@@ -149,6 +151,19 @@ final class Api {
             // the same as a click on the yellow word: a fresh check, then the system request and the pane
             let p = (a["name"] as? String) ?? "Accessibility"
             r.openPermission(p); return ["ok": true, "missing": r.missing]
+        case "/key":
+            // v15: the window's keys through the same handler: down, up, left, space, escape, r, l, a, [, ]
+            let k = (a["key"] as? String ?? "").lowercased()
+            let codes: [String: UInt16] = ["down": 125, "up": 126, "left": 123, "space": 49, "escape": 53, "esc": 53]
+            let ok = AppDelegate.handle(keyCode: codes[k] ?? 0xFFFF, chars: codes[k] == nil ? k : "")
+            return ["ok": ok, "phase": "\(r.phase)", "line": r.lineID, "selected_take": j(r.selected), "status": r.status]
+        case "/take/import":
+            // v15: a WAV taken in as the next take of a sentence (copied): tests without a microphone
+            guard let id = a["line"] as? String, let path = a["path"] as? String, let f = r.importTake(line: id, path: path) else { return ["ok": false, "message": "line and path (a WAV) required, and the app idle"] }
+            return ["ok": true, "file": f]
+        case "/take/delete":
+            guard let f = a["file"] as? String, let t = r.takes.first(where: { $0.file == f }) else { return ["ok": false, "message": "no such take file"] }
+            r.deleteTake(t); return ["ok": true, "status": r.status]
         case "/frame":
             // v14: a picture as the live frame of an episode row ({episode, shot?, path}) or the one before ({previous: true});
             // the episode and line he is on never change; his own episode refreshes in place

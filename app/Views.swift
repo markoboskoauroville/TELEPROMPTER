@@ -58,7 +58,6 @@ struct PrompterView: View {
                     .frame(height: stillH)
                 }
                 lineList.frame(maxHeight: .infinity)
-                chips
                 controls
                 generateButton
                 Text(rig.status).font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
@@ -178,6 +177,8 @@ struct PrompterView: View {
                     Text("3").tag(3); Text("5").tag(5); Text("10").tag(10)
                 }.pickerStyle(.segmented).fixedSize()
             }
+            Text("Keys: ↓ next sentence · ↑ previous · ← this sentence again · Space pause / play, while recording stop and save · R record (countdown) · L listen · A approve · [ ] takes · Esc stop the countdown, twice: throw a take away")
+                .font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
             Text("Sound Recorder: " + (rig.doorFunctions.contains("remote.on") ? (rig.remoteOn ? "remote mode on" : "remote mode ready") : "no remote mode in this version")
                  + (rig.doorFunctions.contains("takes.export") ? ", joins the takes itself" : ", the takes are joined here"))
                 .font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
@@ -228,8 +229,8 @@ struct PrompterView: View {
     /// play, pause, repeat: and that's all (Marko, 29.11.2026)
     var transport: some View {
         HStack(spacing: 22) {
-            tButton("play.fill", on: rig.phase == .playing, label: "Play", id: "play") { rig.play() }
-            tButton("pause.fill", on: rig.phase == .paused, label: "Pause", id: "pause") { rig.pause() }
+            tButton("play.fill", on: rig.phase == .playing, label: "Play", id: "play") { rig.play() }.help("Play (Space); ← from the beginning")
+            tButton("pause.fill", on: rig.phase == .paused, label: "Pause", id: "pause") { rig.pause() }.help("Pause (Space)")
             tButton("repeat", on: rig.loop, label: rig.loop ? "Repeat on" : "Repeat off", id: "repeat") { rig.toggleRepeat() }
             // v14: the camera (quiet, the weight of the gear): another picture for this frame; right click: the picture before
             Button(action: { rig.choosePicture() }) {
@@ -292,9 +293,7 @@ struct PrompterView: View {
                                 Text(l.text).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 4)
                                 Text(secs(l.target)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim)
-                                Text(chosen.map { String(format: "✓ %.1f", $0.seconds) } ?? (mine.isEmpty ? "" : "\(mine.count) take\(mine.count == 1 ? "" : "s")"))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(chosen != nil ? Ink.green : Ink.dim).frame(width: 64, alignment: .trailing)
+                                takeMenu(l, mine, chosen).frame(width: 96, alignment: .trailing)
                             }
                             .padding(.vertical, 3).padding(.horizontal, 6)
                             .background(i == rig.index ? Ink.panel : Color.clear)
@@ -308,6 +307,34 @@ struct PrompterView: View {
                 }
             }
             .onChange(of: rig.index) { _, _ in if let id = rig.line?.id { withAnimation { sv.scrollTo(id, anchor: .center) } } }
+        }
+    }
+
+    /// v15: the takes of one sentence under ONE control: how many and which is selected; its drop down lists them
+    /// (number, length, time, ✓ on the approved one), chooses one, or moves one to the Trash
+    @ViewBuilder func takeMenu(_ l: Line, _ mine: [Take], _ chosen: Take?) -> some View {
+        if mine.isEmpty {
+            Text("").frame(width: 96)
+        } else {
+            let sorted = mine.sorted { $0.take < $1.take }
+            let sel = sorted.first { $0.file == rig.selected } ?? chosen ?? sorted.last!
+            Menu {
+                ForEach(sorted) { t in
+                    Button("take \(t.take) · \(String(format: "%.2f", t.seconds)) s · \(t.date.split(separator: " ").last.map(String.init) ?? "")\(t.chosen ? "  ✓ approved" : "")") { rig.selectTake(t) }
+                }
+                Divider()
+                Menu("Move a take to the Trash") {
+                    ForEach(sorted) { t in Button("take \(t.take)\(t.chosen ? " (the approved one)" : "")") { rig.deleteTake(t) } }
+                }
+            } label: {
+                Text("\(chosen != nil ? "✓ " : "")t\(sel.take) · \(mine.count) take\(mine.count == 1 ? "" : "s")")
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(chosen != nil ? Ink.green : Ink.dim)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+            .disabled(rig.recording || rig.phase.isCountdown)
+            .help("The takes of \(l.id): choose one for L (listen) and A (approve); [ ] step through them")
+            .accessibilityLabel("Takes of \(l.id)")
+            .accessibilityIdentifier("takes-\(l.id)")
         }
     }
 
@@ -389,8 +416,10 @@ struct PrompterView: View {
         HStack(spacing: 12) {
             Spacer(minLength: 0)
             step(1, rig.phase == .recording ? "STOP" : (rig.phase.isCountdown ? "…" : "RECORD"), on: rig.phase == .recording || rig.phase.isCountdown, colour: Ink.red, id: "record") { rig.record() }
+                .help("R: countdown, then record this sentence; Space stops and saves; Esc twice throws the take away")
                 .disabled(!(rig.phase == .idle || rig.phase == .playing || rig.phase == .paused || rig.phase == .recording || rig.phase.isCountdown))
             step(2, rig.phase == .listening ? "STOP" : "LISTEN", on: rig.phase == .listening, colour: Ink.green, id: "listen") { rig.listen() }
+                .help("L: the selected take of this sentence; Space pauses")
                 .disabled(rig.selected == nil || rig.recording || rig.phase.isCountdown || rig.phase == .generating)
             step(3, "APPROVE", on: rig.lineTakes.contains { $0.chosen && $0.file == rig.selected }, colour: Ink.green, id: "approve") { rig.approve() }
                 .disabled(rig.selected == nil || rig.busy)

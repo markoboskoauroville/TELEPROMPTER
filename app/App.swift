@@ -8,7 +8,7 @@ import SwiftUI
 // through its door, files each take under takes/<episode>/ with TAKES.txt, and holds PatchWork and the recorder at its
 // sides with the magnet (MANTRA_MANIFEST kits/snap-companion). A standard window; its X quits the app.
 
-let VERSION = 14
+let VERSION = 15
 let APP_NAME = "Teleprompter (Mantra)"
 
 @main
@@ -59,23 +59,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.setFrame(NSRect(x: s.midX - wd / 2, y: s.maxY - h - 20, width: wd, height: h), display: false)
     }
 
-    /// the keys (tutorials.md): Space play / stop (and stops a take: "When I'm done, I just press the space bar and we save the
-    /// file"), R record (the countdown), L listen to the take, ← → line, ↑ ↓ episode
+    /// the keys (v15, Marko 29.11.2026: "Please update our apps to be very keyboard friendly"), no modifier, this window:
+    ///   ↓ next sentence and play · ↑ previous sentence and play · ← the sentence again from its beginning
+    ///   Space pause / resume (a guide, a take, the clip); while recording: stop and save · R countdown, then record
+    ///   L listen to the selected take · A approve it · [ ] the takes of this sentence · Esc stop a countdown; twice: throw a take away
+    /// The monitor takes the key before any button, so a clicked button never catches Space or the arrows.
     private func key(_ e: NSEvent) -> Bool {
         guard e.window === window, e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        if let r = e.window?.firstResponder, r is NSTextView { return false }      // never while text is being typed
+        return Self.handle(keyCode: e.keyCode, chars: e.charactersIgnoringModifiers ?? "")
+    }
+
+    /// the same keys for the API (POST /key {key}), so they can be checked without a hand on the keyboard
+    @discardableResult
+    static func handle(keyCode: UInt16, chars: String) -> Bool {
         let r = Rig.shared
-        switch e.keyCode {
+        switch keyCode {
         case 49:                                   // Space
-            if r.phase == .recording { r.stopRecord() } else if r.phase.isCountdown { r.record() } else { r.togglePlayPause() }
-        case 123: r.step(-1)
-        case 124: r.step(1)
-        case 126: r.episodeStep(1)
-        case 125: r.episodeStep(-1)
+            if r.phase == .recording { r.stopRecord() } else if r.phase.isCountdown { r.escape() } else { r.togglePlayPause() }
+        case 125: r.step(1)                        // ↓ next sentence (plays)
+        case 126: r.step(-1)                       // ↑ previous sentence (plays)
+        case 123: r.replayLine()                   // ← from the beginning
+        case 53: r.escape()                        // Esc
         default:
-            switch e.charactersIgnoringModifiers?.lowercased() {
+            switch chars.lowercased() {
             case "r": r.record()
             case "l": r.listen()
             case "a": r.approve()
+            case "[": r.stepTake(-1)
+            case "]": r.stepTake(1)
             default: return false
             }
         }

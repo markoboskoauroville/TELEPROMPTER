@@ -462,30 +462,38 @@ final class Rig: ObservableObject {
         startTick()
     }
 
-    /// ▶: resume what is paused, else play the line (or the clip on screen)
+    /// ▶: resume what is paused (a guide, a take, the clip), else play the line (or the clip on screen)
     func play() {
         if phase == .paused {
-            if showing != nil { player.play() } else { audio?.play() }
-            t0 = Date().addingTimeInterval(-elapsed); phase = .playing; startTick(); return
+            if showing != nil && !pausedListening { player.play() } else { audio?.play() }
+            t0 = Date().addingTimeInterval(-elapsed); phase = pausedListening ? .listening : .playing; pausedListening = false
+            startTick(); return
         }
         guard phase == .idle else { return }
         playGuide()
     }
-    /// ❚❚
+    /// ❚❚ (Space): a guide, a take or the clip
     func pause() {
-        guard phase == .playing else { return }
-        if showing != nil { player.pause() } else { audio?.pause() }
+        guard phase == .playing || phase == .listening else { return }
+        pausedListening = phase == .listening
+        if showing != nil && !pausedListening { player.pause() } else { audio?.pause() }
         phase = .paused
+    }
+    private var pausedListening = false
+    /// ← (v15): the current sentence again from its beginning
+    func replayLine() {
+        guard !busy || phase == .paused else { return }
+        stopPlayback(); playGuide()
     }
     /// ↻: the line (or the clip) again and again until pressed again
     func toggleRepeat() {
         loop.toggle()
         audio?.numberOfLoops = loop ? -1 : 0
     }
-    func togglePlayPause() { phase == .playing ? pause() : play() }
+    func togglePlayPause() { (phase == .playing || phase == .listening) ? pause() : play() }
 
     func stopPlayback() {
-        audio?.stop(); audio = nil; player.pause()
+        audio?.stop(); audio = nil; player.pause(); pausedListening = false
         if phase == .playing || phase == .paused || phase == .listening { phase = .idle }
         elapsed = 0
     }
@@ -493,7 +501,7 @@ final class Rig: ObservableObject {
     // MARK: 1 RECORD (countdown, red REC; Space saves), through Sound Recorder's door
 
     func record() {
-        if phase == .recording { stopRecord(); return }
+        if phase == .recording { discardArmed = nil; stopRecord(); return }
         if case .countdown = phase { phase = .idle; status = "Countdown stopped."; return }
         stopPlayback()
         guard phase == .idle, episode != nil, line != nil else { return }
@@ -519,7 +527,9 @@ final class Rig: ObservableObject {
         let file = "\(e.episode)_\(id)_t\(String(format: "%02d", n)).wav"
         try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
         // the input is set by us (PatchWork plays into BlackHole 2ch); his output stays his
-        let args: [String: Any] = ["device": source, "out": takesDir + "/" + file, "hold_voice": true]
+        // v15: group and take let Sound Recorder show the takes of one sentence under one icon (the door ignores fields it
+        // does not know, measured on v26)
+        let args: [String: Any] = ["device": source, "out": takesDir + "/" + file, "hold_voice": true, "group": "\(e.episode)_\(id)", "take": n]
         let asked = Date()
         Door.call("record.input", args) { r in
             if r == nil, attempt == 0 {
@@ -556,6 +566,22 @@ final class Rig: ObservableObject {
         }
     }
 
+    /// Esc (v15): a countdown stops at once; a running take is thrown away only on a second Esc within 2 s (the first one
+    /// only says so), so a stray key never loses a good take
+    private var discardArmed: Date?
+    private var discarding = false
+    func escape() {
+        if phase.isCountdown { phase = .idle; status = "Countdown stopped."; return }
+        guard phase == .recording else { if phase == .playing || phase == .listening || phase == .paused { stopPlayback() }; return }
+        if let t = discardArmed, Date().timeIntervalSince(t) < 2 {
+            discardArmed = nil; discarding = true
+            stopRecord()
+        } else {
+            discardArmed = Date()
+            status = "Press Esc again to throw this take away (Space keeps it)."
+        }
+    }
+
     func stopRecord() {
         guard phase == .recording else { return }
         stopping = true; phase = .saving
@@ -573,6 +599,12 @@ final class Rig: ObservableObject {
             self.phase = .idle; self.stopping = false
             guard let p = self.pending else { return }
             self.pending = nil
+            if self.discarding {
+                self.discarding = false
+                try? FileManager.default.removeItem(atPath: self.takesDir + "/" + p.file)
+                self.status = "\(p.line) take \(p.take) thrown away (Esc)."
+                return
+            }
             guard state == "done" else { self.status = "The take was not saved: " + ((job["error"] as? String) ?? "Sound Recorder gave no take"); return }
             let secs = (job["seconds"] as? Double) ?? self.elapsed
             let peak = job["peak_dbfs"] as? Double
@@ -600,7 +632,55 @@ final class Rig: ObservableObject {
         startTick()
     }
 
-    func selectTake(_ t: Take) { guard !busy else { return }; selected = t.file }
+    /// a take chosen in a sentence's drop down (or by [ ]): selected for LISTEN and APPROVE; its sentence becomes current
+    func selectTake(_ t: Take) {
+        guard !busy || phase == .paused else { return }
+        if t.line != lineID, let i = episode?.lines.firstIndex(where: { $0.id == t.line }) {
+            stopPlayback(); index = i
+            if let e = episode { UserDefaults.standard.set(t.line, forKey: "line." + e.episode) }
+        }
+        selected = t.file
+        status = "\(t.line) take \(t.take) selected (\(String(format: "%.2f", t.seconds)) s)\(t.chosen ? ", the approved one" : "")."
+    }
+
+    /// [ and ] (v15): the takes of the current sentence, one after the other
+    func stepTake(_ d: Int) {
+        let mine = lineTakes.sorted { $0.take < $1.take }
+        guard !mine.isEmpty, !recording else { return }
+        let i = mine.firstIndex { $0.file == selected } ?? (d > 0 ? -1 : mine.count)
+        let j = min(max(0, i + d), mine.count - 1)
+        selectTake(mine[j])
+    }
+
+    /// delete one take (only from its drop down): moved to the Trash, never silently; the approval goes with it
+    func deleteTake(_ t: Take) {
+        guard !busy else { return }
+        let url = URL(fileURLWithPath: takesDir + "/" + t.file)
+        var trashed: NSURL?
+        do { try FileManager.default.trashItem(at: url, resultingItemURL: &trashed) }
+        catch { if FileManager.default.fileExists(atPath: url.path) { status = "\(t.file) could not be moved to the Trash: \(error.localizedDescription)"; return } }
+        takes.removeAll { $0.file == t.file }
+        writeTakes()
+        if selected == t.file { selected = lineTakes.last { $0.chosen }?.file ?? lineTakes.last?.file }
+        status = "\(t.line) take \(t.take) moved to the Trash" + (t.chosen ? "; this sentence has no approved take now." : ".")
+        if t.chosen { allApprovedChanged() }
+    }
+
+    /// a WAV taken in as a take of a sentence (tests and the API; the file is copied, never moved)
+    func importTake(line id: String, path: String) -> String? {
+        guard let e = episode, e.lines.contains(where: { $0.id == id }), !busy else { return nil }
+        let n = (takes.filter { $0.line == id }.map(\.take).max() ?? 0) + 1
+        let file = "\(e.episode)_\(id)_t\(String(format: "%02d", n)).wav"
+        try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
+        guard (try? FileManager.default.copyItem(atPath: path, toPath: takesDir + "/" + file)) != nil else { return nil }
+        let secs = (try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: takesDir + "/" + file)))?.duration ?? 0
+        let f = DateFormatter(); f.dateFormat = "d.M.yyyy HH:mm"
+        takes.append(Take(file: file, line: id, take: n, seconds: secs, target: e.lines.first { $0.id == id }?.target, peak: nil,
+                          chosen: false, date: f.string(from: Date()), source: "imported"))
+        writeTakes()
+        if id == lineID { selected = file }
+        return file
+    }
 
     /// the selected take becomes the line's approved one; when every line has one, the stitch and the price follow
     func approve() {
