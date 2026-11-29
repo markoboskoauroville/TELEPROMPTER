@@ -3,19 +3,17 @@ import Network
 
 // The local door of Teleprompter (Mantra): JSON over HTTP on 127.0.0.1, port claimed as "teleprompter" in MANTRA_PORTS
 // (usually 8967; ~/.config/mantra-ports.json). The same functions as the window, for a session or Queen:
-//   GET  /status                       version, episode, line, whole, recording, elapsed, source, magnets, status text
-//   GET  /episodes                     every episode of the reels repository
-//   GET  /takes[?episode=EP00]         the takes of the open (or named) episode, with the chosen ones
-//   POST /open {episode}               open an episode
-//   POST /line {line} | {whole:true}   choose a line, or the whole-episode take
-//   POST /play                         1 the clip (with the guide voice when it has no sound), or stop
-//   POST /record/start, /record/stop   2 the countdown and the take through Sound Recorder (Mantra), Space's stop
-//   POST /listen, /take {file}         3 the take over the silent clip; which take
-//   POST /approve {dry_run} | {confirm:"spend"}   4 the Higgsfield job (dry_run stops before the paid call)
-//   POST /settings {picture_in_take, road, resolution}
-//   POST /magnets {on}, /magnets/default, /permission {name}, /front/recorder, /front/patchwork; GET /companions  (the magnet, its default arrangement, the yellow word)
-//   POST /magnets {on}                 PatchWork and Sound Recorder stuck to the window, or free
-//   POST /source {source}              "patchwork" or an input device's name
+//   GET  /status                       version, episode, line, phase, frame, takes approved, the GENERATE price, settings,
+//                                      Sound Recorder's door functions, remote mode, magnets, status text
+//   GET  /episodes, /takes[?episode=], /companions
+//   POST /open {episode}; /line {line, play?} (a click on a line: its guide plays at once)
+//   POST /play, /pause, /repeat {on?}      the three player controls
+//   POST /record/start (countdown, then the take through Sound Recorder's door), /record/stop (= Space: saves the take)
+//   POST /listen, /take {file}, /approve {file?}    the take of the line, its approval
+//   POST /stitch                       the approved takes joined (takes.export or tools/stitch_takes.py) and quoted
+//   POST /generate {dry_run:true} | {confirm:"spend"}   the clip from Higgsfield (dry_run stops before the paid call)
+//   POST /settings {resolution, road, source, guide_voice, countdown}
+//   POST /magnets {on}, /magnets/default, /permission {name}, /front/recorder, /front/patchwork
 /// an optional as JSON: the value, or null
 func j(_ v: Any?) -> Any { v ?? NSNull() }
 
@@ -76,16 +74,15 @@ final class Api {
         switch path {
         case "/status", "/":
             return ["ok": true, "app": APP_NAME, "version": VERSION, "port": Int(port), "repo": r.repo,
-                    "episode": j(r.episode?.episode), "title": j(r.episode?.title),
-                    "line": r.lineID, "whole": r.whole, "target": j(r.target),
+                    "episode": j(r.episode?.episode), "title": j(r.episode?.title), "line": r.lineID, "target": j(r.line?.target),
                     "lines": (r.episode?.lines ?? []).map { (l: Line) -> [String: Any] in ["id": l.id, "shot": l.shot, "text": l.text, "target": j(l.target), "mode": l.mode] },
-                    "phase": "\(r.phase)", "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100,
-                    "clip": j(r.clip?.path), "clip_seconds": j(r.clip?.seconds), "clip_versions": r.clip?.versions ?? [], "showing": j(r.showing),
-                    "selected_take": j(r.selected), "approve": r.approveTitle, "can_approve": r.canApprove,
-                    "picture_in_take": r.pictureInTake, "road": r.road, "resolution": r.res,
-                    "mode": r.generateMode ? "generate" : "replace", "frame": j(r.frame),
-                    "guides": Array(r.guides.keys).sorted(), "source": r.source, "magnets": r.magnetState, "status": r.status,
-                    "takes_dir": r.takesDir]
+                    "phase": "\(r.phase)", "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100, "repeat": r.loop,
+                    "frame": j(r.frame), "frame_note": r.frameNote, "showing": j(r.showing), "clips": r.clips,
+                    "selected_take": j(r.selected), "approved": r.approvedCount, "all_approved": r.allApproved,
+                    "generate": r.generateTitle, "can_generate": r.canGenerate,
+                    "settings": ["resolution": r.res, "road": r.road, "source": r.source, "guide_voice": r.guideVoice, "countdown": r.countdownLength],
+                    "recorder_door": Array(r.doorFunctions).sorted(), "remote_on": r.remoteOn,
+                    "guides": Array(r.guides.keys).sorted(), "magnets": r.magnetState, "status": r.status, "takes_dir": r.takesDir]
         case "/episodes":
             return ["ok": true, "episodes": r.episodes.map { (e: EpisodeRef) -> [String: Any] in ["episode": e.episode, "title": e.title, "series": e.series, "lines": e.lines,
                                                               "whole_target": j(e.whole_target)] }]
@@ -103,14 +100,19 @@ final class Api {
             guard let ep = a["episode"] as? String else { return ["ok": false, "message": "episode is required"] }
             r.open(ep); return ["ok": true, "message": "opening \(ep)"]
         case "/line":
-            if (a["whole"] as? Bool) == true { r.setWhole(true); return ["ok": true, "line": WHOLE] }
+            // a click on a line: its guide plays at once ({"play": false} only selects it)
             guard let id = a["line"] as? String, let i = r.episode?.lines.firstIndex(where: { $0.id == id }) else { return ["ok": false, "message": "no such line"] }
-            r.selectLine(i); return ["ok": true, "line": id]
+            r.selectLine(i, play: (a["play"] as? Bool) ?? true); return ["ok": true, "line": id]
         case "/play":
-            r.togglePlay(); return ["ok": true, "phase": "\(r.phase)"]
+            r.play(); return ["ok": true, "phase": "\(r.phase)"]
+        case "/pause":
+            r.pause(); return ["ok": true, "phase": "\(r.phase)"]
+        case "/repeat":
+            if let on = a["on"] as? Bool { if on != r.loop { r.toggleRepeat() } } else { r.toggleRepeat() }
+            return ["ok": true, "repeat": r.loop]
         case "/record/start":
-            guard r.phase == .idle else { return ["ok": false, "message": "busy: \(r.phase)"] }
-            r.record(); return ["ok": true, "message": "countdown 5 to 0, then the take; see /status"]
+            guard r.phase == .idle || r.phase == .playing || r.phase == .paused else { return ["ok": false, "message": "busy: \(r.phase)"] }
+            r.record(); return ["ok": true, "message": "countdown \(r.countdownLength) to 0, then the take; see /status"]
         case "/record/stop":
             guard r.phase == .recording else { return ["ok": false, "message": "not recording (\(r.phase))"] }
             r.stopRecord(); return ["ok": true, "message": "saving; see /takes"]
@@ -120,11 +122,17 @@ final class Api {
             guard let f = a["file"] as? String, let t = r.takes.first(where: { $0.file == f }) else { return ["ok": false, "message": "no such take file"] }
             r.selectTake(t); return ["ok": true, "selected": f]
         case "/approve":
-            // dry_run: true runs everything up to the paid call and stops (tests); without it this SPENDS the quoted credits
-            guard r.canApprove else { return ["ok": false, "message": r.approveTitle] }
+            // the selected take (or {"file"}) becomes the line's approved take; no spending here
+            if let f = a["file"] as? String, let t = r.takes.first(where: { $0.file == f }) { r.selectTake(t) }
+            r.approve(); return ["ok": true, "approved": r.approvedCount, "status": r.status]
+        case "/stitch":
+            r.stitchAndQuote(); return ["ok": true, "message": "stitching and quoting; see /status generate"]
+        case "/generate":
+            // dry_run: true runs everything up to the paid call and stops (tests); a real one SPENDS the price on the button
+            guard r.canGenerate else { return ["ok": false, "message": r.generateTitle] }
             let dry = (a["dry_run"] as? Bool) ?? false
-            if !dry && (a["confirm"] as? String) != "spend" { return ["ok": false, "message": "a real APPROVE from the API needs {\"confirm\":\"spend\"}"] }
-            r.approve(dryRun: dry, again: dry ? true : nil); return ["ok": true, "message": r.status, "price": r.approveTitle]
+            if !dry && (a["confirm"] as? String) != "spend" { return ["ok": false, "message": "a real GENERATE from the API needs {\"confirm\":\"spend\"}"] }
+            r.generate(dryRun: dry); return ["ok": true, "message": r.status, "price": r.generateTitle]
         case "/magnets":
             r.magnets((a["on"] as? Bool) ?? !r.snapped); return ["ok": true, "magnets": r.magnetState]
         case "/front/recorder", "/front/patchwork":
@@ -139,16 +147,15 @@ final class Api {
             // the same as a click on the yellow word: a fresh check, then the system request and the pane
             let p = (a["name"] as? String) ?? "Accessibility"
             r.openPermission(p); return ["ok": true, "missing": r.missing]
-        case "/source":
-            guard let s = a["source"] as? String else { return ["ok": false, "message": "source is required", "sources": r.sources] }
-            r.setSource(s); return ["ok": true, "source": r.source]
         case "/settings":
-            if let p = a["picture_in_take"] as? Bool { r.setPictureInTake(p) }
-            if let road = a["road"] as? String { r.setRoad(road) }
-            if let res = a["resolution"] as? String { r.setRes(res) }
-            return ["ok": true, "picture_in_take": r.pictureInTake, "road": r.road, "resolution": r.res]
+            if let v = a["resolution"] as? String { r.setRes(v) }
+            if let v = a["road"] as? String { r.setRoad(v) }
+            if let v = a["source"] as? String { r.setSource(v) }
+            if let v = a["guide_voice"] as? String { r.setGuideVoice(v) }
+            if let v = a["countdown"] as? Int { r.setCountdown(v) }
+            return ["ok": true, "resolution": r.res, "road": r.road, "source": r.source, "guide_voice": r.guideVoice, "countdown": r.countdownLength]
         default:
-            return ["ok": false, "message": "GET /status /episodes /takes; POST /open /line /play /record/start /record/stop /listen /take /approve /magnets /source /settings"]
+            return ["ok": false, "message": "GET /status /episodes /takes /companions; POST /open /line /play /pause /repeat /record/start /record/stop /listen /take /approve /stitch /generate /settings /magnets /magnets/default /permission /front/recorder /front/patchwork"]
         }
     }
 }

@@ -1,8 +1,10 @@
 import SwiftUI
 import AVKit
 
-// The window, one numbered workflow (interface-as-numbered-workflow): 1 PLAY · 2 RECORD · 3 LISTEN · 4 APPROVE · price.
-// Above it the clip (9:16) beside the line to read (large, MA Reader's highlight). One title only: the system title bar.
+// v10 window: the still image (never goes away) with three controls under it (play, pause, repeat) beside the line to read
+// (large, MA Reader's highlight); the lines (a click plays that line's guide at once); the takes of the line; the workflow
+// 1 RECORD · 2 LISTEN · 3 APPROVE and, once every line is approved, 4 GENERATE CLIP with its price. Secondary settings sit
+// behind the quiet gear. One title only: the system title bar.
 
 enum Ink {
     static let ground = Color(red: 0.10, green: 0.10, blue: 0.11)
@@ -35,25 +37,32 @@ struct PlayerPane: NSViewRepresentable {
 
 struct PrompterView: View {
     @EnvironmentObject var rig: Rig
+    @State private var gearOpen = false
+
     var body: some View {
         GeometryReader { geo in
             let w = max(300, geo.size.width - 20)
-            let videoH = max(200, min(geo.size.height * 0.56, (w * 0.42) * 16 / 9))
+            let stillH = max(200, min(geo.size.height * 0.56, (w * 0.42) * 16 / 9))
             VStack(alignment: .leading, spacing: 8) {
                 header
                 HStack(alignment: .top, spacing: 14) {
-                    if !rig.whole { video.frame(width: videoH * 9 / 16, height: videoH) }
+                    VStack(spacing: 6) {
+                        still.frame(width: stillH * 9 / 16, height: stillH - 34)
+                        transport
+                    }
+                    .frame(width: stillH * 9 / 16, height: stillH)
                     VStack(alignment: .leading, spacing: 8) {
-                        ScrollView { readText(width: rig.whole ? w : max(160, w - videoH * 9 / 16 - 14)) }
+                        ScrollView { readText(width: max(160, w - stillH * 9 / 16 - 14)) }
                         durations
                     }
-                    .frame(height: videoH)
+                    .frame(height: stillH)
                 }
                 lineList.frame(maxHeight: .infinity)
                 chips
-                resolution
                 controls
-                footer
+                generateButton
+                Text(rig.status).font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
+                if !rig.magnetText.isEmpty { Text(rig.magnetText).font(.system(size: 11)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true) }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
@@ -64,6 +73,8 @@ struct PrompterView: View {
         .foregroundStyle(Ink.text)
         .onAppear { rig.loadEpisodes() }
     }
+
+    // MARK: the top row
 
     var header: some View {
         HStack(spacing: 10) {
@@ -77,16 +88,9 @@ struct PrompterView: View {
                 }
             } label: { Text(rig.episode.map { "\($0.episode)  \($0.title)" } ?? "Episode").lineLimit(1) }
             .menuStyle(.borderlessButton).fixedSize()
-            .accessibilityLabel("Episode")
-            Picker("", selection: Binding(get: { rig.whole }, set: { rig.setWhole($0) })) {
-                Text("LINE").tag(false)
-                Text("WHOLE EPISODE").tag(true)
-            }
-            .pickerStyle(.segmented).fixedSize()
             .disabled(rig.busy)
-            .accessibilityLabel("Line or whole episode")
+            .accessibilityLabel("Episode")
             Spacer(minLength: 4)
-            // the yellow word while a permission is off (kits/permissions, swift-apps.md): a click = enable it
             ForEach(rig.missing, id: \.self) { p in
                 Button(action: { rig.openPermission(p) }) {
                     Text(Permissions.word(p)).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(Ink.permission)
@@ -96,14 +100,20 @@ struct PrompterView: View {
                 .accessibilityLabel("Permission \(p)")
                 .accessibilityIdentifier("permission-\(p)")
             }
-            // the magnet: lit = windows attach when they touch; click = on / off; hold or its menu: default arrangement
-            // v8: the companions called to the front (Marko: "If they are lost somewhere, I can just bring them to the front")
             ViewThatFits(in: .horizontal) {
                 companionButtons(["SOUND RECORDER", "BLUE CAT"])
                 companionButtons(["RECORDER", "BLUE CAT"])
                 companionButtons(["REC", "BC"])
             }
-            // the magnet (kits/snap-companion MagnetGlyph): outline = off, filled white = on; click on / off, hold default
+            // the gear: the less important settings (quiet, the weight of the magnet: mantra-design-language.md)
+            Button(action: { gearOpen.toggle() }) {
+                Image(systemName: "gearshape").font(.system(size: 13, weight: .regular)).foregroundStyle(Ink.text)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $gearOpen, arrowEdge: .bottom) { gear }
+            .help("Settings: resolution, road, input, guide voice, countdown")
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("settings")
             MagnetGlyph(on: rig.snapped, ink: Ink.text).frame(width: 13, height: 15).padding(4).contentShape(Rectangle())
                 .onTapGesture { rig.toggleMagnets() }
                 .onLongPressGesture(minimumDuration: 0.7) { rig.defaultArrangement() }
@@ -136,26 +146,96 @@ struct PrompterView: View {
         }
     }
 
-    var video: some View {
-        ZStack(alignment: .topLeading) {
+    var gear: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Settings").font(.system(size: 13, weight: .semibold))
+            row("Resolution") {
+                Picker("", selection: Binding(get: { rig.res }, set: { rig.setRes($0) })) {
+                    Text("480p").tag("480p"); Text("720p").tag("720p"); Text("1080p").tag("1080p")
+                }.pickerStyle(.segmented).fixedSize()
+            }
+            row("Generation") {
+                Picker("", selection: Binding(get: { rig.road }, set: { rig.setRoad($0) })) {
+                    Text("Seedance 2.5").tag("B"); Text("Seedance 2.0 Mini (cheaper, unproven)").tag("C")
+                }.pickerStyle(.menu).fixedSize()
+            }
+            row("Record from") {
+                Picker("", selection: Binding(get: { rig.source }, set: { rig.setSource($0) })) {
+                    ForEach(Array(Set(rig.sources + [rig.source])).sorted(), id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.menu).fixedSize()
+            }
+            row("Guide voice") {
+                Picker("", selection: Binding(get: { rig.guideVoice }, set: { rig.setGuideVoice($0) })) {
+                    ForEach(VOICES, id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.menu).fixedSize()
+            }
+            row("Countdown") {
+                Picker("", selection: Binding(get: { rig.countdownLength }, set: { rig.setCountdown($0) })) {
+                    Text("3").tag(3); Text("5").tag(5); Text("10").tag(10)
+                }.pickerStyle(.segmented).fixedSize()
+            }
+            Text("Sound Recorder: " + (rig.doorFunctions.contains("remote.on") ? (rig.remoteOn ? "remote mode on" : "remote mode ready") : "no remote mode in this version")
+                 + (rig.doorFunctions.contains("takes.export") ? ", joins the takes itself" : ", the takes are joined here"))
+                .font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 380)
+        .disabled(rig.busy)
+    }
+
+    func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack { Text(label).font(.system(size: 12)).foregroundStyle(Ink.dim).frame(width: 96, alignment: .leading); content() }
+    }
+
+    // MARK: the still and its three controls
+
+    var still: some View {
+        ZStack {
             Rectangle().fill(Color.black)
             if rig.showing != nil { PlayerPane(player: rig.player) }
             else if let f = rig.frame, let img = NSImage(contentsOfFile: f) {
-                // voice first: the start frame as a still until the clip is generated with his take
-                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityLabel("Start frame")
+                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).accessibilityLabel("Reference frame")
             } else {
-                Text(rig.lineInfo ? "The start frame of this line is not made yet.\nPLAY reads it with the guide voice." : "")
-                    .font(.system(size: 12)).foregroundStyle(Ink.dim).multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text(rig.frameNote.isEmpty ? "" : rig.frameNote).font(.system(size: 11)).foregroundStyle(Ink.dim)
+                    .multilineTextAlignment(.center).padding(10)
             }
             if rig.phase == .recording {
-                Text("● REC").font(.system(size: 14, weight: .heavy, design: .monospaced)).foregroundStyle(.white)
-                    .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Ink.red)).padding(8)
+                VStack { HStack {
+                    Text("● REC").font(.system(size: 14, weight: .heavy, design: .monospaced)).foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Ink.red)).padding(8)
+                    Spacer() }; Spacer() }
             }
         }
         .overlay(RoundedRectangle(cornerRadius: 4).stroke(rig.phase == .recording ? Ink.red : Color.clear, lineWidth: 4))
         .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+
+    /// play, pause, repeat: and that's all (Marko, 29.11.2026)
+    var transport: some View {
+        HStack(spacing: 22) {
+            tButton("play.fill", on: rig.phase == .playing, label: "Play", id: "play") { rig.play() }
+            tButton("pause.fill", on: rig.phase == .paused, label: "Pause", id: "pause") { rig.pause() }
+            tButton("repeat", on: rig.loop, label: rig.loop ? "Repeat on" : "Repeat off", id: "repeat") { rig.toggleRepeat() }
+            if !rig.clips.isEmpty {
+                Button(action: { rig.showing == nil ? rig.showClip(rig.clips.last!) : rig.showStill() }) {
+                    Text(rig.showing == nil ? "CLIP" : "STILL").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
+                }
+                .buttonStyle(.plain)
+                .help(rig.showing == nil ? "Show the generated clip in the player" : "Back to the still image")
+                .accessibilityIdentifier("clip-or-still")
+            }
+        }
+        .frame(height: 28)
+        .disabled(rig.recording || rig.phase.isCountdown || rig.phase == .generating)
+    }
+
+    func tButton(_ symbol: String, on: Bool, label: String, id: String, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) {
+            Image(systemName: symbol).font(.system(size: 14, weight: .regular)).foregroundStyle(on ? Color.white : Ink.dim).frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
     }
 
     @ViewBuilder var countdownOverlay: some View {
@@ -169,6 +249,8 @@ struct PrompterView: View {
             .allowsHitTesting(false)
         }
     }
+
+    // MARK: the lines
 
     var lineList: some View {
         ScrollViewReader { sv in
@@ -188,12 +270,13 @@ struct PrompterView: View {
                                     .foregroundStyle(chosen != nil ? Ink.green : Ink.dim).frame(width: 64, alignment: .trailing)
                             }
                             .padding(.vertical, 3).padding(.horizontal, 6)
-                            .background(!rig.whole && i == rig.index ? Ink.panel : Color.clear)
+                            .background(i == rig.index ? Ink.panel : Color.clear)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .id(l.id)
                         .accessibilityLabel("Line \(l.id)")
+                        .accessibilityIdentifier("line-\(l.id)")
                     }
                 }
             }
@@ -203,16 +286,13 @@ struct PrompterView: View {
 
     func readText(width: CGFloat) -> some View {
         let size = max(22, min(52, width / 11))
-        let lines: [Line] = rig.whole ? (rig.episode?.lines ?? []) : (rig.line.map { [$0] } ?? [])
-        return VStack(alignment: .leading, spacing: size * 0.6) {
-            if lines.isEmpty { Text(rig.episode == nil ? "Open an episode." : "This episode has no spoken lines.").foregroundStyle(Ink.dim) }
-            ForEach(lines) { l in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(l.id) · \(l.mode.isEmpty ? "shot \(l.shot)" : l.mode) · \(secs(l.target))")
-                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)
-                    Text(lit(l)).font(.system(size: rig.whole ? size * 0.6 : size)).lineSpacing(size * 0.18)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        return VStack(alignment: .leading, spacing: 4) {
+            if let l = rig.line {
+                Text("\(l.id) · \(l.mode.isEmpty ? "shot \(l.shot)" : l.mode) · \(secs(l.target))\(rig.makingGuide == l.id ? " · making the guide…" : "")")
+                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)
+                Text(lit(l)).font(.system(size: size)).lineSpacing(size * 0.18).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(rig.episode == nil ? "Open an episode." : "This episode has no spoken lines.").foregroundStyle(Ink.dim)
             }
         }
         .frame(width: width, alignment: .leading)
@@ -221,7 +301,6 @@ struct PrompterView: View {
     func lit(_ l: Line) -> AttributedString {
         let words = l.text.split(separator: " ").map(String.init)
         let w = rig.litWord(for: l)
-        let current = rig.whole ? (!rig.recording || rig.wholeLine == l.id) : true
         let end: (String) -> Bool = { $0.hasSuffix(".") || $0.hasSuffix("?") || $0.hasSuffix("!") }
         var s0 = 0, s1 = words.count - 1
         if let w {
@@ -233,7 +312,6 @@ struct PrompterView: View {
             var a = AttributedString(word)
             if i == w { a.backgroundColor = Ink.red; a.foregroundColor = .white }
             else if w != nil && i >= s0 && i <= s1 { a.backgroundColor = Ink.yellow; a.foregroundColor = Ink.yellowInk }
-            else if rig.whole && !current { a.foregroundColor = Ink.dim }
             out += a
             if i < words.count - 1 {
                 var sp = AttributedString(" ")
@@ -245,21 +323,15 @@ struct PrompterView: View {
     }
 
     var durations: some View {
-        let t = rig.target
-        let clipS = rig.whole ? nil : rig.clip?.seconds
+        let t = rig.line?.target
         let take = rig.takes.first { $0.file == rig.selected }
-        let limit = clipS ?? t ?? .infinity
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 12) {
                 Text("shot \(secs(t))")
-                if let c = clipS { Text("clip \(secs(c))") }
-                if let g = rig.whole ? nil : rig.guides[rig.lineID]?.seconds { Text("guide \(secs(g))").foregroundStyle(g > (t ?? .infinity) + 0.25 ? Ink.amber : Ink.dim) }
+                if let g = rig.guides[rig.lineID]?.seconds { Text("guide \(secs(g))").foregroundStyle(g > (t ?? .infinity) + 0.25 ? Ink.amber : Ink.dim) }
             }
             if rig.phase == .recording { Text(String(format: "● %.1f s", rig.elapsed)).foregroundStyle(Ink.red) }
-            else if let k = take {
-                Text("take \(k.take) · \(String(format: "%.2f", k.seconds)) s").foregroundStyle(k.seconds > limit + 0.2 ? Ink.amber : Ink.green)
-                if let q = rig.quotes[k.file], let c = q.seconds, q.road != "A" { Text("charged for \(fmt(c)) s (whole seconds, 4 at least)").foregroundStyle(Ink.dim).font(.system(size: 11, design: .monospaced)) }
-            }
+            else if let k = take { Text("take \(k.take) · \(String(format: "%.2f", k.seconds)) s\(k.chosen ? " ✓" : "")").foregroundStyle(k.chosen ? Ink.green : Ink.text) }
         }
         .font(.system(size: 13, design: .monospaced))
     }
@@ -279,51 +351,33 @@ struct PrompterView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Take \(t.take) of \(t.line)")
                 }
-                if let c = rig.clip, c.versions.count > 1 {
-                    Text("clip:").font(.system(size: 11)).foregroundStyle(Ink.dim).padding(.leading, 8)
-                    ForEach(Array(c.versions.enumerated()), id: \.offset) { i, p in
-                        Button(action: { rig.showVersion(p) }) {
-                            Text(i == 0 ? "v1 guide" : "v\(i + 1)").font(.system(size: 12, design: .monospaced))
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(rig.showing == p ? Ink.green : Ink.dim, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(i == 0 ? "Clip version 1, guide voice" : "Clip version \(i + 1)")
-                    }
-                }
             }
         }
-        .frame(height: rig.lineTakes.isEmpty && (rig.clip?.versions.count ?? 0) < 2 ? 0 : 28)
+        .frame(height: rig.lineTakes.isEmpty ? 0 : 28)
     }
+
+    // MARK: the workflow
 
     var controls: some View {
         HStack(spacing: 12) {
             Spacer(minLength: 0)
-            step(1, rig.makingGuide ? "MAKING…" : (rig.phase == .playing ? "STOP" : "PLAY"), on: rig.phase == .playing, colour: Ink.orange, id: "play") { rig.togglePlay() }
-                .disabled(rig.whole || !(rig.phase == .idle || rig.phase == .playing))
-            step(2, rig.phase == .recording ? "STOP" : (rig.phase.isCountdown ? "…" : "RECORD"), on: rig.phase == .recording || rig.phase.isCountdown, colour: Ink.red, id: "record") { rig.record() }
-                .disabled(!(rig.phase == .idle || rig.phase == .recording || rig.phase.isCountdown))
-            step(3, rig.phase == .listening ? "STOP" : "LISTEN", on: rig.phase == .listening, colour: Ink.green, id: "listen") { rig.listen() }
-                .disabled(rig.selected == nil || !(rig.phase == .idle || rig.phase == .listening))
-            step(4, rig.approveTitle, on: rig.phase == .sending, colour: Ink.amber, id: "approve") { rig.approve() }
-                .disabled(!rig.canApprove)
+            step(1, rig.phase == .recording ? "STOP" : (rig.phase.isCountdown ? "…" : "RECORD"), on: rig.phase == .recording || rig.phase.isCountdown, colour: Ink.red, id: "record") { rig.record() }
+                .disabled(!(rig.phase == .idle || rig.phase == .playing || rig.phase == .paused || rig.phase == .recording || rig.phase.isCountdown))
+            step(2, rig.phase == .listening ? "STOP" : "LISTEN", on: rig.phase == .listening, colour: Ink.green, id: "listen") { rig.listen() }
+                .disabled(rig.selected == nil || rig.recording || rig.phase.isCountdown || rig.phase == .generating)
+            step(3, "APPROVE", on: rig.lineTakes.contains { $0.chosen && $0.file == rig.selected }, colour: Ink.green, id: "approve") { rig.approve() }
+                .disabled(rig.selected == nil || rig.busy)
             Spacer(minLength: 0)
         }
     }
 
-    /// the resolution beside the price (the quotes differ a lot: 480p, 720p, 1080p), remembered
-    var resolution: some View {
-        HStack(spacing: 8) {
+    var generateButton: some View {
+        HStack {
             Spacer(minLength: 0)
-            Text(rig.generateMode ? "first generation, his voice baked in:" : "replace the voice of this clip:").foregroundStyle(Ink.dim)
-            Picker("", selection: Binding(get: { rig.res }, set: { rig.setRes($0) })) {
-                Text("480p").tag("480p"); Text("720p").tag("720p"); Text("1080p").tag("1080p")
-            }
-            .pickerStyle(.segmented).fixedSize().disabled(rig.busy)
-            .accessibilityLabel("Resolution")
+            step(4, rig.generateTitle, on: rig.phase == .generating, colour: Ink.amber, id: "generate") { rig.generate() }
+                .disabled(!rig.canGenerate)
             Spacer(minLength: 0)
         }
-        .font(.system(size: 11))
     }
 
     func step(_ n: Int, _ word: String, on: Bool, colour: Color, id: String, _ act: @escaping () -> Void) -> some View {
@@ -340,39 +394,5 @@ struct PrompterView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(word.capitalized)
         .accessibilityIdentifier(id)
-    }
-
-    var footer: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !rig.magnetText.isEmpty { Text(rig.magnetText).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true) }
-            Text(rig.status).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                Menu {
-                    ForEach(rig.sources, id: \.self) { s in
-                        Button(s == PATCHWORK ? "Blue Cat's PatchWork (its own sound)" : s) { rig.setSource(s) }
-                    }
-                } label: { Text("record from: " + (rig.source == PATCHWORK ? "PatchWork" : rig.source)).lineLimit(1) }
-                .menuStyle(.borderlessButton).fixedSize().disabled(rig.busy)
-                .accessibilityLabel("Record from")
-                Toggle("picture in take", isOn: Binding(get: { rig.pictureInTake }, set: { rig.setPictureInTake($0) }))
-                    .toggleStyle(.checkbox).disabled(rig.busy)
-                    .help("On: the clip runs silently during the take, so you speak to the lips and the take fits the clip")
-                Menu {
-                    if rig.generateMode {
-                        Button("B · Seedance 2.5 from the start frame (the EP00 test's road)") { rig.setRoad("B") }
-                        Button("C · Seedance 2.0 Mini from the start frame (cheapest, unproven)") { rig.setRoad("C") }
-                    } else {
-                        Button("A · Seedance 2.5 edit, keeps the picture") { rig.setRoad("A") }
-                        Button("C · Seedance 2.0 Mini guided by the clip (cheapest, unproven)") { rig.setRoad("C") }
-                    }
-                } label: { Text("road \(rig.road)").lineLimit(1) }
-                .menuStyle(.borderlessButton).fixedSize().disabled(rig.busy)
-                .accessibilityLabel("Higgsfield road")
-                Spacer()
-                Text("Space play/stop · R record · L listen · ← → line · v\(VERSION)").foregroundStyle(Ink.dim)
-                    .lineLimit(1).minimumScaleFactor(0.6)
-            }
-        }
-        .font(.system(size: 11))
     }
 }

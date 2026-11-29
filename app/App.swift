@@ -8,7 +8,7 @@ import SwiftUI
 // through its door, files each take under takes/<episode>/ with TAKES.txt, and holds PatchWork and the recorder at its
 // sides with the magnet (MANTRA_MANIFEST kits/snap-companion). A standard window; its X quits the app.
 
-let VERSION = 9
+let VERSION = 10
 let APP_NAME = "Teleprompter (Mantra)"
 
 @main
@@ -44,7 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ n: Notification) {
-        if Rig.shared.phase == .recording { Door.call("record.stop", [:]) { _ in }; Thread.sleep(forTimeInterval: 0.3) }
+        if Rig.shared.phase == .recording { _ = Door.callSync("record.stop", [:]) }
+        Rig.shared.remoteStop(sync: true)          // v10: Sound Recorder leaves remote mode (its own record key works again)
     }
 
     /// first start: the middle of the Mac's own screen (the BenQ is Marko's working screen), room left and right for the magnets
@@ -65,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let r = Rig.shared
         switch e.keyCode {
         case 49:                                   // Space
-            if r.phase == .recording { r.stopRecord() } else if r.phase.isCountdown { r.stopAll() } else { r.togglePlay() }
+            if r.phase == .recording { r.stopRecord() } else if r.phase.isCountdown { r.record() } else { r.togglePlayPause() }
         case 123: r.step(-1)
         case 124: r.step(1)
         case 126: r.episodeStep(1)
@@ -74,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch e.charactersIgnoringModifiers?.lowercased() {
             case "r": r.record()
             case "l": r.listen()
+            case "a": r.approve()
             default: return false
             }
         }
