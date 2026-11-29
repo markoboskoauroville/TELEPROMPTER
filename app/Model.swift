@@ -216,8 +216,9 @@ final class Rig: ObservableObject {
         p.arguments = ["-I", repo + "/tools/" + args[0]] + Array(args.dropFirst())
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" + (env["PATH"].map { ":" + $0 } ?? "")
+        env["GIT_TERMINAL_PROMPT"] = "0"
         p.environment = env
-        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
+        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe(); p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { return (-1, "") }
         var all = ""
         let h = out.fileHandleForReading
@@ -246,12 +247,23 @@ final class Rig: ObservableObject {
     /// window, never fails loudly: a small word when it could not
     func pullRepo(_ then: (() -> Void)? = nil) {
         DispatchQueue.global().async {
+            // v17: the same git as the Terminal (Homebrew's, whose keychain helper is already allowed): Apple's /usr/bin/git
+            // asked the keychain through a helper this app was never allowed and hung; never a prompt, never longer than 30 s
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            let brew = "/opt/homebrew/bin/git"
+            p.executableURL = URL(fileURLWithPath: FileManager.default.isExecutableFile(atPath: brew) ? brew : "/usr/bin/git")
             p.arguments = ["-C", self.repo, "pull", "--ff-only", "-q"]
-            p.standardOutput = Pipe(); p.standardError = Pipe()
+            var env = ProcessInfo.processInfo.environment
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            p.environment = env
+            p.standardOutput = Pipe(); p.standardError = Pipe(); p.standardInput = FileHandle.nullDevice
             var ok = false
-            if (try? p.run()) != nil { p.waitUntilExit(); ok = p.terminationStatus == 0 }
+            if (try? p.run()) != nil {
+                let deadline = Date().addingTimeInterval(30)
+                while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.2) }
+                if p.isRunning { p.terminate() } else { ok = p.terminationStatus == 0 }
+            }
             DispatchQueue.main.async { self.repoNote = ok ? "" : "repo not updated"; then?() }
         }
     }
