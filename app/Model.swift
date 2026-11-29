@@ -457,6 +457,8 @@ final class Rig: ObservableObject {
             let (_, out) = self.tool(["voice_swap.py", e.episode, t.line, "--take", String(t.take), "--quote", "--road", road, "--res", res, "--json"])
             let r = self.result(out)
             DispatchQueue.main.async {
+                // v5: a quote for a road or resolution that is no longer chosen (two quotes crossing) is dropped, never shown
+                guard road == self.road, res == self.res else { return }
                 if self.quoting == file { self.quoting = nil }
                 self.quotes[file] = Quote(credits: r?["credits"] as? Double, balance: r?["balance"] as? Double,
                                           error: r == nil ? "no answer from voice_swap.py" : r?["error"] as? String,
