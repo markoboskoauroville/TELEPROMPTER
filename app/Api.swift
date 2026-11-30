@@ -16,6 +16,8 @@ import Network
 //   POST /take/import {line, path}, /take/delete {file}   a WAV as the next take (tests), a take to the Trash
 //   POST /stitch                       the approved takes joined (takes.export or tools/stitch_takes.py) and quoted
 //   POST /generate {dry_run:true} | {confirm:"spend"}   the clip from Higgsfield (dry_run stops before the paid call)
+//   GET  /project; POST /project/new {path, from_episode?}, /project/open {path}, /project/save, /project/rescan,
+//        /project/collect, /project/add {scene?, kind, path}, /project/close      v20: .TEL projects
 //   POST /settings {resolution, road, source, guide_voice, countdown}
 //   POST /magnets {on}, /magnets/default, /permission {name}, /front/recorder, /front/patchwork
 /// an optional as JSON: the value, or null
@@ -77,7 +79,7 @@ final class Api {
         let r = Rig.shared
         switch path {
         case "/status", "/":
-            return ["ok": true, "app": APP_NAME, "version": VERSION, "port": Int(port), "repo": r.repo,
+            return ["ok": true, "app": APP_NAME, "version": VERSION, "port": Int(port), "repo": r.repo, "project": j(r.projectFile), "still_warning": j(r.stillWarning),
                     "episode": j(r.episode?.episode), "title": j(r.episode?.title), "line": r.lineID, "target": j(r.line?.target),
                     "lines": (r.episode?.lines ?? []).map { (l: Line) -> [String: Any] in ["id": l.id, "shot": l.shot, "text": l.text, "target": j(l.target), "mode": l.mode] },
                     "phase": "\(r.phase)", "recording": r.recording, "elapsed": (r.elapsed * 100).rounded() / 100, "repeat": r.loop,
@@ -87,6 +89,26 @@ final class Api {
                     "settings": ["resolution": r.res, "road": r.road, "source": r.source, "guide_voice": r.guideVoice, "countdown": r.countdownLength],
                     "recorder_door": Array(r.doorFunctions).sorted(), "remote_on": r.remoteOn,
                     "guides": Array(r.guides.keys).sorted(), "magnets": r.magnetState, "status": r.status, "takes_dir": r.takesDir]
+        case "/project":
+            return r.projectJSON
+        case "/project/new":
+            guard let path = a["path"] as? String else { return ["ok": false, "message": "path (the new project folder) is required"] }
+            let ok = r.newProject(folder: (path as NSString).expandingTildeInPath, fromEpisode: (a["from_episode"] as? Bool) ?? false)
+            return ["ok": ok, "message": r.status]
+        case "/project/open":
+            guard let path = a["path"] as? String else { return ["ok": false, "message": "path (a .TEL) is required"] }
+            let ok = r.openProject((path as NSString).expandingTildeInPath); return ["ok": ok, "message": r.status]
+        case "/project/save":
+            let ok = r.saveProject(); return ["ok": ok, "message": r.status]
+        case "/project/rescan":
+            let ok = r.rescanProject(); return ["ok": ok, "message": r.status]
+        case "/project/collect":
+            let ok = r.collectAll(); return ["ok": ok, "message": r.status]
+        case "/project/add":
+            guard let file = a["path"] as? String, let kind = a["kind"] as? String else { return ["ok": false, "message": "kind (stills, sound, prompts, voice, finals) and path are required"] }
+            let ok = r.addToScene((a["scene"] as? String) ?? r.lineID, kind, (file as NSString).expandingTildeInPath); return ["ok": ok, "message": r.status]
+        case "/project/close":
+            r.closeProject(); return ["ok": true, "message": r.status]
         case "/episodes":
             return ["ok": true, "episodes": r.episodes.map { (e: EpisodeRef) -> [String: Any] in ["episode": e.episode, "title": e.title, "series": e.series, "lines": e.lines,
                                                               "whole_target": j(e.whole_target)] }]

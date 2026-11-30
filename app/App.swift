@@ -8,7 +8,7 @@ import SwiftUI
 // through its door, files each take under takes/<episode>/ with TAKES.txt, and holds PatchWork and the recorder at its
 // sides with the magnet (MANTRA_MANIFEST kits/snap-companion). A standard window; its X quits the app.
 
-let VERSION = 19
+let VERSION = 20
 let APP_NAME = "Teleprompter (Mantra)"
 
 @main
@@ -22,6 +22,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     var window: NSWindow!
+
+    /// v20: a double-clicked .TEL (Finder, `open`): the project opens here
+    func application(_ app: NSApplication, open urls: [URL]) {
+        guard let u = urls.first(where: { $0.pathExtension.lowercased() == "tel" }) else { return }
+        Rig.shared.openProject(u.path)
+        window?.makeKeyAndOrderFront(nil)
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu()
@@ -103,12 +110,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(.separator())
         m.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = m
+        let fileItem = NSMenuItem(); main.addItem(fileItem)
+        let f = NSMenu(title: "File")
+        func add(_ title: String, _ act: Selector, _ key: String, _ mods: NSEvent.ModifierFlags = [.command]) {
+            let i = f.addItem(withTitle: title, action: act, keyEquivalent: key); i.keyEquivalentModifierMask = mods; i.target = self
+        }
+        add("New Project…", #selector(newProject), "n")
+        add("New Project from This Episode…", #selector(newFromEpisode), "n", [.command, .shift])
+        add("Open .TEL…", #selector(openTel), "o")
+        f.addItem(.separator())
+        add("Save", #selector(saveTel), "s")
+        add("Collect All and Save", #selector(collectTel), "s", [.command, .shift])
+        add("Rescan Project Folder", #selector(rescanTel), "r")
+        add("Add File to This Sentence…", #selector(addFile), "i")
+        f.addItem(.separator())
+        add("Show Project in Finder", #selector(revealTel), "r", [.command, .shift])
+        add("Close Project", #selector(closeTel), "w", [.command, .shift])
+        fileItem.submenu = f
         let editItem = NSMenuItem(); main.addItem(editItem)
         let ed = NSMenu(title: "Edit")
         ed.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editItem.submenu = ed
         NSApp.mainMenu = main
     }
+
+    @objc private func newProject() { Rig.shared.askNewProject(fromEpisode: false) }
+    @objc private func newFromEpisode() { Rig.shared.askNewProject(fromEpisode: true) }
+    @objc private func openTel() { Rig.shared.askOpenProject() }
+    @objc private func saveTel() { Rig.shared.saveProject() }
+    @objc private func collectTel() { Rig.shared.collectAll() }
+    @objc private func rescanTel() { Rig.shared.rescanProject() }
+    @objc private func addFile() { Rig.shared.askAddFile() }
+    @objc private func revealTel() { Rig.shared.revealProject() }
+    @objc private func closeTel() { Rig.shared.closeProject() }
 
     @objc private func checkUpdates() { Updater.checkAtStart(delay: 0, manual: true) }
 }

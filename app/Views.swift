@@ -59,7 +59,7 @@ struct PrompterView: View {
                 }
                 lineList.frame(maxHeight: .infinity)
                 controls
-                generateButton
+                if rig.project == nil { generateButton } else { projectRow }
                 Text(rig.status).font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
                 keyLine
                 if !rig.magnetText.isEmpty { Text(rig.magnetText).font(.system(size: 11)).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true) }
@@ -109,6 +109,8 @@ struct PrompterView: View {
     var header: some View {
         HStack(spacing: 10) {
             Menu {
+                projectMenuItems
+                Divider()
                 // v14: every episode file of the three series, read from the reels repo (a new one appears by itself);
                 // an episode without spoken lines is shown but cannot be opened
                 ForEach(Array(Set(rig.episodes.map(\.series))).sorted(), id: \.self) { s in
@@ -119,7 +121,7 @@ struct PrompterView: View {
                         }
                     }
                 }
-            } label: { Text(rig.episode.map { "\(seriesName($0.series)) · \($0.episode) \($0.title)" } ?? "Episode").lineLimit(1) }
+            } label: { Text(rig.project.map { "Project · \($0.name)" } ?? rig.episode.map { "\(seriesName($0.series)) · \($0.episode) \($0.title)" } ?? "Episode").lineLimit(1) }
             .menuStyle(.borderlessButton).fixedSize()
             .disabled(rig.busy)
             .accessibilityLabel("Episode")
@@ -238,6 +240,10 @@ struct PrompterView: View {
             if rig.showing == nil && !rig.frameSize.isEmpty {
                 VStack { Spacer(); Text(rig.frameSize).font(.system(size: 10)).foregroundStyle(Ink.dim).padding(4) }
             }
+            if rig.showing == nil, let w = rig.stillWarning {
+                VStack { Spacer(); Text(w.uppercased()).font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Ink.permission)
+                    .multilineTextAlignment(.center).padding(6).background(Color.black.opacity(0.75)).padding(6) }
+            }
             if rig.phase == .recording {
                 VStack { HStack {
                     Text("● REC").font(.system(size: 14, weight: .heavy, design: .monospaced)).foregroundStyle(.white)
@@ -280,7 +286,8 @@ struct PrompterView: View {
                     Text(rig.showing == nil ? "CLIP" : "STILL").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.dim)
                 }
                 .buttonStyle(.plain)
-                .help(rig.showing == nil ? "Show the generated clip in the player" : "Back to the still image")
+                .contextMenu { ForEach(rig.clips, id: \.self) { c in Button((c as NSString).lastPathComponent) { rig.showClip(c) } } }
+                .help(rig.showing == nil ? "Show the generated clip in the player (right click: choose one)" : "Back to the still image")
                 .accessibilityIdentifier("clip-or-still")
             }
         }

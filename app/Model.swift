@@ -102,6 +102,8 @@ final class Rig: ObservableObject {
     @Published var frameRow: String?                // v14: the FRAMES.txt row id the still on screen comes from (S4, ALL)
     @Published var frameSize = ""                   // "1024 × 1536 (not 9:16)" when it is not 9:16, else empty
     @Published var repoNote = ""                    // a small word when the reels repository could not be updated
+    @Published var project: TelProject?             // v20: a .TEL project is open (else an episode of the reels repo)
+    @Published var projectFile: String?
     @Published var loop = false                     // repeat
     @Published var selected: String?                // the take LISTEN plays and APPROVE marks
     @Published var quote: EpisodeQuote?
@@ -117,10 +119,10 @@ final class Rig: ObservableObject {
     @Published var countdownLength: Int = UserDefaults.standard.object(forKey: "countdown") as? Int ?? 5
 
     let player = AVPlayer()
-    private var audio: AVAudioPlayer?
+    var audio: AVAudioPlayer?
     private var tick: Timer?
     private var keepAlive: Timer?
-    private var t0: Date?
+    var t0: Date?
     private var pending: (file: String, line: String, take: Int, target: Double?)?
     private var magnetRig: SnapRig?
     private var stopping = false
@@ -205,7 +207,9 @@ final class Rig: ObservableObject {
 
     // MARK: episodes and lines
 
-    var takesDir: String { repo + "/takes/" + (episode?.episode ?? "none") }
+    var takesDir: String { if let r = projectRoot { return r + "/sound/takes" }; return repo + "/takes/" + (episode?.episode ?? "none") }
+    /// a take's file on disk: in a project the take is a path of the .TEL
+    func takePath(_ f: String) -> String { if let r = projectRoot { return Tel.resolve(f, r) }; return takesDir + "/" + f }
     var line: Line? { guard let e = episode, !e.lines.isEmpty else { return nil }; return e.lines[min(max(0, index), e.lines.count - 1)] }
     var lineID: String { line?.id ?? "" }
 
@@ -269,6 +273,7 @@ final class Rig: ObservableObject {
     }
 
     func loadEpisodes() {
+        if project == nil, let last = UserDefaults.standard.string(forKey: "project"), FileManager.default.fileExists(atPath: last) { openProject(last) }
         pullRepo { self.listEpisodes() }
     }
 
@@ -277,6 +282,7 @@ final class Rig: ObservableObject {
             let list = self.data(["episode_lines.py", "--list", "--json"]).flatMap { try? JSONDecoder().decode([EpisodeRef].self, from: $0) } ?? []
             DispatchQueue.main.async {
                 self.episodes = list
+                if self.project != nil { return }
                 if list.isEmpty { self.status = "No episodes found in \(self.repo) (tools/episode_lines.py)."; return }
                 let last = UserDefaults.standard.string(forKey: "episode") ?? list[0].episode
                 self.open(list.first { $0.episode == last }?.episode ?? list[0].episode)
@@ -292,6 +298,7 @@ final class Rig: ObservableObject {
 
     /// v14: the open episode read again where he is (same line): a frame or a text changed elsewhere
     func refreshInPlace() {
+        if project != nil { rescanProject(); return }
         guard let e = episode else { return }
         let keep = lineID
         DispatchQueue.global().async {
@@ -314,7 +321,7 @@ final class Rig: ObservableObject {
         frameNote = "The reference frame of \(e.episode) is not made yet (production/frames/FRAMES.txt)."
     }
 
-    private func setFrame(_ path: String, row: String) {
+    func setFrame(_ path: String, row: String) {
         frame = path; frameRow = row; frameNote = ""
         frameSize = ""
         if let rep = NSImageRep(contentsOfFile: path), rep.pixelsWide > 0, rep.pixelsHigh > 0 {
@@ -330,6 +337,8 @@ final class Rig: ObservableObject {
             guard let d = self.data(["episode_lines.py", "--json", id]), let e = try? JSONDecoder().decode(Episode.self, from: d) else {
                 DispatchQueue.main.async { self.status = "Episode \(id) could not be read." }; return }
             DispatchQueue.main.async {
+                self.project = nil; self.projectFile = nil
+                UserDefaults.standard.removeObject(forKey: "project")
                 self.episode = e
                 UserDefaults.standard.set(id, forKey: "episode")
                 self.readTakes(); self.readGuides(); self.findClips()
@@ -393,6 +402,7 @@ final class Rig: ObservableObject {
 
     /// a picture (chosen, dropped, or from the API) as the live frame of an episode row; the episode he is on stays
     func setPicture(_ path: String, episode ep: String? = nil, row: String? = nil, done: (([String: Any]?) -> Void)? = nil) {
+        if project != nil { addToScene(row ?? lineID, "stills", path); done?(["ok": true]); return }
         guard let cur = episode?.episode ?? ep else { return }
         let e = ep ?? cur, id = row ?? (e == cur ? cameraRow : "ALL")
         status = "New picture for \(e) \(id)…"
@@ -404,6 +414,7 @@ final class Rig: ObservableObject {
     }
 
     func previousPicture(episode ep: String? = nil, row: String? = nil, done: (([String: Any]?) -> Void)? = nil) {
+        if project != nil { previousSceneStill(row ?? lineID); done?(["ok": true]); return }
         guard let cur = episode?.episode ?? ep else { return }
         let e = ep ?? cur, id = row ?? (e == cur ? cameraRow : "ALL")
         DispatchQueue.global().async {
@@ -425,10 +436,11 @@ final class Rig: ObservableObject {
         status = "\(e) \(id): \((f as NSString).lastPathComponent) is the frame now" + (pushed ? " (saved to GitHub)." : " (here only: not pushed).")
     }
 
-    private func lineChanged(play: Bool) {
+    func lineChanged(play: Bool) {
         stopPlayback()
         showing = nil
-        if let e = episode, let f = frameFor(e.episode, lineID) { setFrame(f, row: lineID) }   // else the last still stays
+        if project != nil { showSceneStill() }
+        else if let e = episode, let f = frameFor(e.episode, lineID) { setFrame(f, row: lineID) }   // else the last still stays
         selected = lineTakes.last { $0.chosen }?.file ?? lineTakes.last?.file
         if play { playGuide() }
     }
@@ -438,6 +450,7 @@ final class Rig: ObservableObject {
     func guidePath(_ id: String) -> String { takesDir + "/guide/\(episode?.episode ?? "")_\(id)" }
 
     func readGuides() {
+        if project != nil { readProjectGuides(); return }
         var g: [String: Guide] = [:]
         for l in episode?.lines ?? [] {
             if let d = FileManager.default.contents(atPath: guidePath(l.id) + ".json"), let x = try? JSONDecoder().decode(Guide.self, from: d),
@@ -451,6 +464,7 @@ final class Rig: ObservableObject {
     func playGuide() {
         guard let e = episode, let l = line, !busy else { return }
         if showing != nil { playClip(); return }
+        if project != nil { playScene(); return }
         guard guides[l.id] != nil else {
             guard makingGuide == nil else { return }
             makingGuide = l.id
@@ -536,12 +550,12 @@ final class Rig: ObservableObject {
         guard let e = episode else { phase = .idle; return }
         let id = lineID
         let n = (takes.filter { $0.line == id }.map(\.take).max() ?? 0) + 1
-        let file = "\(e.episode)_\(id)_t\(String(format: "%02d", n)).wav"
+        let file = takeName(id, n)
         try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
         // the input is set by us (PatchWork plays into BlackHole 2ch); his output stays his
         // v15: group and take let Sound Recorder show the takes of one sentence under one icon (the door ignores fields it
         // does not know, measured on v26)
-        let args: [String: Any] = ["device": source, "out": takesDir + "/" + file, "hold_voice": true, "group": "\(e.episode)_\(id)", "take": n]
+        let args: [String: Any] = ["device": source, "out": takePath(file), "hold_voice": true, "group": "\(e.episode)_\(id)", "take": n]
         let asked = Date()
         Door.call("record.input", args) { r in
             if r == nil, attempt == 0 {
@@ -613,7 +627,7 @@ final class Rig: ObservableObject {
             self.pending = nil
             if self.discarding {
                 self.discarding = false
-                try? FileManager.default.removeItem(atPath: self.takesDir + "/" + p.file)
+                try? FileManager.default.removeItem(atPath: self.takePath(p.file))
                 self.status = "\(p.line) take \(p.take) thrown away (Esc)."
                 return
             }
@@ -638,7 +652,7 @@ final class Rig: ObservableObject {
         if phase == .listening { stopPlayback(); return }
         guard phase == .idle || phase == .paused || phase == .playing, let f = selected else { status = "No take of this line yet: RECORD first."; return }
         stopPlayback(); showing = nil
-        guard let a = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: takesDir + "/" + f)) else { status = "\(f) cannot be played."; return }
+        guard let a = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: takePath(f))) else { status = "\(f) cannot be played."; return }
         audio = a; a.play()
         phase = .listening; t0 = Date(); elapsed = 0
         startTick()
@@ -671,7 +685,7 @@ final class Rig: ObservableObject {
     /// delete one take (only from its drop down): moved to the Trash, never silently; the approval goes with it
     func deleteTake(_ t: Take) {
         guard !busy else { return }
-        let url = URL(fileURLWithPath: takesDir + "/" + t.file)
+        let url = URL(fileURLWithPath: takePath(t.file))
         var trashed: NSURL?
         do { try FileManager.default.trashItem(at: url, resultingItemURL: &trashed) }
         catch { if FileManager.default.fileExists(atPath: url.path) { status = "\(t.file) could not be moved to the Trash: \(error.localizedDescription)"; return } }
@@ -686,10 +700,10 @@ final class Rig: ObservableObject {
     func importTake(line id: String, path: String) -> String? {
         guard let e = episode, e.lines.contains(where: { $0.id == id }), !busy else { return nil }
         let n = (takes.filter { $0.line == id }.map(\.take).max() ?? 0) + 1
-        let file = "\(e.episode)_\(id)_t\(String(format: "%02d", n)).wav"
+        let file = takeName(id, n)
         try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
-        guard (try? FileManager.default.copyItem(atPath: path, toPath: takesDir + "/" + file)) != nil else { return nil }
-        let secs = (try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: takesDir + "/" + file)))?.duration ?? 0
+        guard (try? FileManager.default.copyItem(atPath: path, toPath: takePath(file))) != nil else { return nil }
+        let secs = (try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: takePath(file))))?.duration ?? 0
         let f = DateFormatter(); f.dateFormat = "d.M.yyyy HH:mm"
         takes.append(Take(file: file, line: id, take: n, seconds: secs, target: e.lines.first { $0.id == id }?.target, peak: nil,
                           chosen: false, date: f.string(from: Date()), source: "imported"))
@@ -712,7 +726,7 @@ final class Rig: ObservableObject {
 
     private func allApprovedChanged() {
         quote = nil
-        if allApproved { stitchAndQuote() }
+        if allApproved && project == nil { stitchAndQuote() }
     }
 
     // MARK: 4 GENERATE CLIP: stitch, quote (free), one job on his click
@@ -720,7 +734,7 @@ final class Rig: ObservableObject {
     /// the approved takes in script order into one WAV: Sound Recorder's takes.export when its door has it, else
     /// tools/stitch_takes.py (lossless: same format, no re-encode); then the free quote for the whole clip
     func stitchAndQuote() {
-        guard let e = episode, allApproved, !busy else { return }
+        guard project == nil, let e = episode, allApproved, !busy else { return }
         let files = e.lines.compactMap { l in takes.first { $0.line == l.id && $0.chosen }.map { takesDir + "/" + $0.file } }
         let out = takesDir + "/\(e.episode)_STITCHED.wav"
         phase = .stitching
@@ -817,6 +831,7 @@ final class Rig: ObservableObject {
     }
 
     func findClips() {
+        if project != nil { findSceneClips(); return }
         guard let e = episode else { clips = []; return }
         let d = repo + "/production/video"
         clips = ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [])
@@ -856,7 +871,8 @@ final class Rig: ObservableObject {
             if ms > (g.words.last?.e ?? 0) + 400 { return nil }
             return g.words.count == n ? i : min(n - 1, Int(Double(i) * Double(n) / Double(g.words.count)))
         }
-        let per = (l.target ?? Double(n) * 0.45) / Double(n)
+        let own = project != nil && phase != .recording ? audio?.duration : nil     // his finished sentence sets the pace
+        let per = (own ?? l.target ?? Double(n) * 0.45) / Double(n)
         let i = Int(t / per)
         return i < n ? i : nil
     }
@@ -866,6 +882,7 @@ final class Rig: ObservableObject {
     var takesFile: String { takesDir + "/TAKES.txt" }
 
     func readTakes() {
+        if project != nil { readProjectTakes(); return }
         var out: [Take] = []
         if let s = try? String(contentsOfFile: takesFile, encoding: .utf8) {
             for r in s.split(separator: "\n") where !r.hasPrefix("#") && !r.hasPrefix("file\t") {
@@ -879,6 +896,7 @@ final class Rig: ObservableObject {
     }
 
     func writeTakes() {
+        if project != nil { writeProjectTakes(); return }
         guard let e = episode else { return }
         try? FileManager.default.createDirectory(atPath: takesDir, withIntermediateDirectories: true)
         var s = "# TAKES of \(e.episode) \"\(e.title)\", written by \(APP_NAME). One take per row, tab-separated. chosen = yes is the line's\n"
@@ -932,7 +950,7 @@ final class Rig: ObservableObject {
 
     // MARK: the clock
 
-    private func startTick() {
+    func startTick() {
         tick?.invalidate()
         tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             guard let self else { return }
